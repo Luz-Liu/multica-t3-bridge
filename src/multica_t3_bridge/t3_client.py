@@ -307,14 +307,83 @@ def _extract_reply_for_run(messages: object, run_id: str) -> str:
     return "\n\n".join(parts)
 
 
+def _extract_json_array(raw: str) -> Optional[list]:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, list):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    return None
+
+
+def _has_pending_background_activity(
+    thread_obj: dict,
+    thread_id: str,
+    project_target: str,
+    deadline: Optional[float],
+) -> bool:
+    """Check whether T3 still has active background tasks/waits that will wake a follow-up run.
+
+    `t3 thread show --json` does not currently include `pendingBackgroundTasks` or
+    `blockedOnThreadWait`, whereas `t3 thread list --project <proj> --json` does.
+    Query `thread list` only when `thread show` looks finished so normal polling stays fast.
+    """
+    if "pendingBackgroundTasks" in thread_obj or "blockedOnThreadWait" in thread_obj:
+        return bool(
+            thread_obj.get("pendingBackgroundTasks")
+            or thread_obj.get("blockedOnThreadWait")
+        )
+
+    if not project_target or not thread_id:
+        return False
+
+    timeout = 10.0
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        timeout = min(timeout, remaining)
+
+    rc, out, _err = run_t3(
+        ["thread", "list", "--project", project_target, "--json"],
+        timeout=timeout,
+    )
+    if rc != 0:
+        return False
+
+    threads = _extract_json_array(out)
+    if threads is None:
+        obj = extract_json_object(out)
+        if isinstance(obj, dict) and isinstance(obj.get("threads"), list):
+            threads = obj["threads"]
+    if not threads:
+        return False
+
+    for entry in threads:
+        if isinstance(entry, dict) and entry.get("threadId") == thread_id:
+            return bool(
+                entry.get("pendingBackgroundTasks")
+                or entry.get("blockedOnThreadWait")
+            )
+    return False
+
+
 def poll_thread_until_done(
     thread_id: str,
     run_id: str,
     *,
+    project_target: str = "",
     deadline: Optional[float],
 ) -> tuple[str, str, str]:
-    """Poll `t3 thread show --json` until `run_id` finishes."""
-    target_ord = _run_ordinal(run_id)
+    """Poll `t3 thread show --json` until `run_id` (and any background-task wakeups) finish."""
+    current_run_id = run_id
+    target_ord = _run_ordinal(current_run_id)
+    awaiting_bg_wakeup = False
+    bg_grace_checks = 0
     consecutive_errors = 0
     transient_errors = 0
     transient_error_since: Optional[float] = None
@@ -378,19 +447,25 @@ def poll_thread_until_done(
         latest_run_id = str(thread.get("latestRunId") or "")
         active_run_id = thread.get("activeRunId")
         pending_req = int(thread.get("pendingRequestCount") or 0)
-        pending_bg = thread.get("pendingBackgroundTasks") or []
-        blocked_wait = bool(thread.get("blockedOnThreadWait"))
         latest_ord = _run_ordinal(latest_run_id)
 
-        if run_id and latest_run_id != run_id:
+        if current_run_id and latest_run_id != current_run_id:
             if target_ord is not None and latest_ord is not None and latest_ord > target_ord:
-                reply = _extract_reply_for_run(show.get("messages"), run_id)
-                return "completed", reply, ""
-            continue
+                if awaiting_bg_wakeup:
+                    # Background task completed and woke a follow-up run; track it to completion.
+                    current_run_id = latest_run_id
+                    target_ord = latest_ord
+                    awaiting_bg_wakeup = False
+                    bg_grace_checks = 0
+                else:
+                    reply = _extract_reply_for_run(show.get("messages"), current_run_id)
+                    return "completed", reply, ""
+            else:
+                continue
 
-        if active_run_id == run_id and run_id:
+        if active_run_id == current_run_id and current_run_id:
             if status == "waiting" and pending_req > 0:
-                return "waiting", _extract_reply_for_run(show.get("messages"), run_id), ""
+                return "waiting", _extract_reply_for_run(show.get("messages"), current_run_id), ""
             continue
 
         if status in ("preparing", "queued", "starting", "running"):
@@ -398,14 +473,26 @@ def poll_thread_until_done(
 
         if status == "waiting":
             if pending_req > 0:
-                return "waiting", _extract_reply_for_run(show.get("messages"), run_id), ""
-            if pending_bg or blocked_wait:
+                return "waiting", _extract_reply_for_run(show.get("messages"), current_run_id), ""
+            if _has_pending_background_activity(thread, thread_id, project_target, deadline):
+                awaiting_bg_wakeup = True
+                bg_grace_checks = 0
                 continue
-            return "waiting", _extract_reply_for_run(show.get("messages"), run_id), ""
+            return "waiting", _extract_reply_for_run(show.get("messages"), current_run_id), ""
 
-        reply = _extract_reply_for_run(show.get("messages"), run_id)
         if status in ("completed", "idle"):
+            if _has_pending_background_activity(thread, thread_id, project_target, deadline):
+                awaiting_bg_wakeup = True
+                bg_grace_checks = 0
+                continue
+            if awaiting_bg_wakeup and bg_grace_checks < 2:
+                # Brief grace window in case T3 cleared pendingBackgroundTasks moments
+                # before spawning the `Background activity updated` follow-up run.
+                bg_grace_checks += 1
+                continue
+            reply = _extract_reply_for_run(show.get("messages"), current_run_id)
             return "completed", reply, ""
 
+        reply = _extract_reply_for_run(show.get("messages"), current_run_id)
         detail = str(thread.get("error") or status or "unknown")
         return "failed", reply, f"T3 thread ended with status={status}: {detail}"

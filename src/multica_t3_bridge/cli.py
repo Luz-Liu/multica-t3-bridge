@@ -471,7 +471,10 @@ def main(argv: list[str]) -> int:
                 init_emitted = True
 
         outcome, reply, error_detail = t3_client.poll_thread_until_done(
-            thread_id, run_id, deadline=deadline
+            thread_id,
+            run_id,
+            project_target=project_target,
+            deadline=deadline,
         )
         duration = round(time.monotonic() - started, 3)
 

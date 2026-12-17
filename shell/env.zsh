@@ -9,7 +9,7 @@ _multica_t3_load_env() {
   if [[ "${PWD:-}" == *"/multica_workspaces/"* || -n "${T3CODE_THREAD_ID:-}" ]]; then
     # Ensure ~/.local/bin (where the optional `multica` shim lives) precedes Homebrew
     # even in non-interactive `zsh -c` shells that skip ~/.zshrc.
-    if [[ -d "$HOME/.local/bin" && ":${PATH:-}:" != "$HOME/.local/bin:"* ]]; then
+    if [[ -d "$HOME/.local/bin" && ":${PATH:-}:" != ":$HOME/.local/bin:"* ]]; then
       export PATH="$HOME/.local/bin:${PATH:-}"
     fi
     () {

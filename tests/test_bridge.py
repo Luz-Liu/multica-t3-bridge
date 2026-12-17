@@ -20,7 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from multica_t3_bridge import config as bridge_config  # noqa: E402
-from multica_t3_bridge import env_bridge, hooks, steer  # noqa: E402
+from multica_t3_bridge import env_bridge, hooks, steer, t3_client  # noqa: E402
 
 
 class BridgeTestSuite(unittest.TestCase):
@@ -374,7 +374,7 @@ class BridgeTestSuite(unittest.TestCase):
             self.assertIn('export EXTRA_KEEP="yes"', migrated)
             self.assertNotIn("chpwd_functions+=(_multica_t3_load_env)", migrated)
 
-            # Verify env.zsh under `zsh -f -u` and PATH prepend inside multica_workspaces.
+            # Verify env.zsh under `zsh -f -u`, PATH prepend, and no duplicate PATH entries.
             ws = home / "multica_workspaces" / "t1"
             ws.mkdir(parents=True)
             (home / ".local" / "state" / "multica-t3-bridge" / "env").mkdir(parents=True)
@@ -384,14 +384,20 @@ class BridgeTestSuite(unittest.TestCase):
                     "-f",
                     "-u",
                     "-c",
-                    f'export PATH="/usr/bin:/bin"; cd "{ws}"; source "{home}/.local/share/multica-t3-bridge/shell/env.zsh"; echo "$PATH"',
+                    f'export PATH="/usr/bin:/bin"; cd "{ws}"; '
+                    f'source "{home}/.local/share/multica-t3-bridge/shell/env.zsh"; '
+                    f'unset _MULTICA_T3_ENV_LOADED; '
+                    f'source "{home}/.local/share/multica-t3-bridge/shell/env.zsh"; '
+                    f'echo "$PATH"',
                 ],
                 env=env,
                 text=True,
                 capture_output=True,
                 check=True,
             )
-            self.assertTrue(r_zsh.stdout.strip().startswith(f"{fake_home}/.local/bin:"))
+            out_path = r_zsh.stdout.strip()
+            self.assertTrue(out_path.startswith(f"{fake_home}/.local/bin:"))
+            self.assertEqual(out_path.split(":").count(f"{fake_home}/.local/bin"), 1)
 
             # Verify clean uninstall.
             subprocess.run(
@@ -404,6 +410,60 @@ class BridgeTestSuite(unittest.TestCase):
             self.assertNotIn("multica-t3-bridge", cleaned)
             self.assertIn('export EXTRA_KEEP="yes"', cleaned)
             self.assertFalse((home / ".local" / "share" / "multica-t3-bridge" / "lib" / "multica_t3_bridge").exists())
+
+    def test_poll_waits_for_background_task_followup_run(self) -> None:
+        tid = "mcp:11111111-2222-3333-4444-555555555555"
+        run1 = f"run:thread:{tid}:ordinal:1"
+        run2 = f"run:thread:{tid}:ordinal:2"
+
+        show_responses = iter(
+            [
+                {
+                    "thread": {"threadId": tid, "status": "completed", "latestRunId": run1, "activeRunId": None, "pendingRequestCount": 0},
+                    "messages": [{"role": "assistant", "runId": run1, "text": "Please hold on..."}],
+                },
+                {
+                    "thread": {"threadId": tid, "status": "running", "latestRunId": run2, "activeRunId": run2, "pendingRequestCount": 0},
+                    "messages": [{"role": "assistant", "runId": run1, "text": "Please hold on..."}],
+                },
+                {
+                    "thread": {"threadId": tid, "status": "completed", "latestRunId": run2, "activeRunId": None, "pendingRequestCount": 0},
+                    "messages": [
+                        {"role": "assistant", "runId": run1, "text": "Please hold on..."},
+                        {"role": "assistant", "runId": run2, "text": "Final answer after background task"},
+                    ],
+                },
+            ]
+        )
+        list_responses = iter(
+            [
+                [{"threadId": tid, "pendingBackgroundTasks": [{"id": "bg-1"}], "blockedOnThreadWait": False}],
+                [{"threadId": tid, "pendingBackgroundTasks": [], "blockedOnThreadWait": False}],
+            ]
+        )
+
+        def fake_run_t3(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+            if args[:2] == ["thread", "show"]:
+                return 0, json.dumps(next(show_responses)), ""
+            if args[:2] == ["thread", "list"]:
+                return 0, json.dumps(next(list_responses)), ""
+            raise AssertionError(f"unexpected args: {args}")
+
+        orig_run = t3_client.run_t3
+        orig_interval = t3_client.POLL_INTERVAL_SECONDS
+        try:
+            t3_client.run_t3 = fake_run_t3
+            t3_client.POLL_INTERVAL_SECONDS = 0.001
+            outcome, reply, err = t3_client.poll_thread_until_done(
+                tid, run1, project_target="/tmp/fake-proj", deadline=None
+            )
+        finally:
+            t3_client.run_t3 = orig_run
+            t3_client.POLL_INTERVAL_SECONDS = orig_interval
+
+        self.assertEqual(outcome, "completed")
+        self.assertEqual(reply, "Final answer after background task")
+        self.assertEqual(err, "")
 
 
 if __name__ == "__main__":

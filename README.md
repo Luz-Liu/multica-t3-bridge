@@ -106,10 +106,13 @@ python3 tests/doctor.py
 
 ---
 
-## 已知限制
+## 已知限制与架构权衡
 
 - **取消/超时不自动中断 T3 线程**：当前 T3 CLI 尚未提供独立的 `t3 thread interrupt` 子命令；在 Multica 侧取消任务或超时后，Bridge 会立即退出并在日志打印对应 `threadId`，如需彻底中止请直接在 T3 Code 桌面端点击停止。
-- **Shell 与平台**：`shell/env.zsh` 面向 macOS + `zsh`；如使用 `bash`/`fish`，可保留 `~/.local/bin/multica` shim（不依赖 zsh）。
+- **Steer 强耦合 Antigravity 私有钩子协议**：运行中实时引导依赖 Antigravity 的 `PreInvocation` hook 与 Multica daemon 的内部 transcript 约定——切换到 Claude / Codex Provider 时不生效，上游协议变更也可能静默降级（默认 fail-open 不影响主流程，也可用 `T3_BRIDGE_STEER=0` 关闭）。
+- **软隔离而非 OS 级沙箱**：各并发任务通过独立 `workdir` 与独占 `$TMPDIR` 做目录级隔离，但 Agent 进程仍运行在宿主机 T3 Code 中、具备当前 macOS 用户权限，并非容器硬沙箱。
+- **过程观测以 T3 Code 为主**：Bridge 通过 `t3 thread show` 轮询同步状态，实时推理与命令输出都在 T3 Code 查看；Multica Web UI 侧仅在任务结束时收到最终汇总回复。
+- **Shell 与平台**：当前支持 macOS + `zsh`（`shell/env.zsh` 依赖 `~/.zshenv`）；如使用 `bash`/`fish`，可保留 `~/.local/bin/multica` shim（不依赖 zsh）。
 
 ---
 

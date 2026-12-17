@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Print shell `export` statements for an active `multica-t3-bridge` task.
+
+Called from `~/.zshenv` (on shell startup and `chpwd`) when `$PWD` is inside
+`*/multica_workspaces/*` or `T3CODE_THREAD_ID` is set.
+Prints nothing unless a matching `0600` state file exists in
+`~/.local/state/multica-t3-bridge/env/`, owned by the current user, with a
+living bridge PID, matched by:
+  1. `T3CODE_THREAD_ID` -> `thread-<sha256(thread_id)>.json`, OR
+  2. `$PWD` (or an ancestor containing `.multica/daemon_task_context.json`)
+     -> `<sha256(task_dir)>.json`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import stat
+from pathlib import Path
+from typing import Optional
+
+STATE_ROOT = Path(
+    os.environ.get(
+        "MULTICA_T3_BRIDGE_STATE_DIR",
+        str(Path.home() / ".local" / "state" / "multica-t3-bridge"),
+    )
+).expanduser()
+ENV_STATE_DIR = STATE_ROOT / "env"
+VALID_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def find_task_workdir(start: Path) -> Optional[Path]:
+    cur = start.resolve()
+    while True:
+        if (cur / ".multica" / "daemon_task_context.json").is_file():
+            return cur
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _load_valid_env_file(
+    env_file: Path, *, expected_field: str, expected_value: str
+) -> Optional[dict[str, str]]:
+    if not env_file.is_file():
+        return None
+    try:
+        st = env_file.stat()
+        if st.st_uid != os.getuid():
+            return None
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            return None
+        data = json.loads(env_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+    if data.get(expected_field) != expected_value:
+        return None
+    pid = data.get("pid")
+    if not isinstance(pid, int) or not pid_alive(pid):
+        return None
+
+    raw_env = data.get("env")
+    if not isinstance(raw_env, dict):
+        return None
+    return {
+        k: v
+        for k, v in raw_env.items()
+        if isinstance(k, str) and isinstance(v, str) and VALID_KEY_RE.match(k)
+    }
+
+
+def resolve_active_env() -> Optional[dict[str, str]]:
+    thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip()
+    if thread_id:
+        tid_hash = hashlib.sha256(thread_id.encode("utf-8")).hexdigest()
+        env = _load_valid_env_file(
+            ENV_STATE_DIR / f"thread-{tid_hash}.json",
+            expected_field="thread_id",
+            expected_value=thread_id,
+        )
+        if env:
+            return env
+
+    task_dir = find_task_workdir(Path.cwd())
+    if task_dir is not None:
+        key = hashlib.sha256(str(task_dir).encode("utf-8")).hexdigest()
+        env = _load_valid_env_file(
+            ENV_STATE_DIR / f"{key}.json",
+            expected_field="workdir",
+            expected_value=str(task_dir),
+        )
+        if env:
+            return env
+
+    return None
+
+
+def main() -> None:
+    raw_env = resolve_active_env()
+    if not raw_env:
+        return
+
+    for k, v in raw_env.items():
+        print(f"export {k}={shlex.quote(v)}")
+
+
+if __name__ == "__main__":
+    main()

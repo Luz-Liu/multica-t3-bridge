@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Transparent `multica` CLI shim for `multica-t3-bridge` runs.
+
+Restores daemon-injected `MULTICA_*` task environment variables published by
+`multica-t3-bridge` ONLY when:
+  1. `MULTICA_TOKEN` is not already set (`mat_*`) in the current environment,
+  2. A matching `0600` bridge env file exists, owned by the current user, with
+     a living bridge PID, matched by:
+     a. `T3CODE_THREAD_ID` -> `thread-<sha256(thread_id)>.json`, OR
+     b. Current directory (or ancestor containing `.multica/daemon_task_context.json`)
+        -> `<sha256(task_dir)>.json`, OR
+     c. (Only when `T3CODE_THREAD_ID` is set) a UUID argument matching
+        `issue-<uuid>.json`.
+
+Outside active bridged Multica tasks, this transparently execs the real
+`multica` binary resolved from `MULTICA_REAL_BIN` or `PATH` with zero
+modifications.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+from typing import Optional
+
+STATE_ROOT = Path(
+    os.environ.get(
+        "MULTICA_T3_BRIDGE_STATE_DIR",
+        str(Path.home() / ".local" / "state" / "multica-t3-bridge"),
+    )
+).expanduser()
+ENV_STATE_DIR = STATE_ROOT / "env"
+UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def resolve_real_multica(env: dict[str, str]) -> str:
+    override = env.get("MULTICA_REAL_BIN", "").strip()
+    if override and os.path.isfile(override) and os.access(override, os.X_OK):
+        return override
+
+    self_real = os.path.realpath(__file__)
+    seen: set[str] = set()
+    search_dirs = [d for d in env.get("PATH", "").split(os.pathsep) if d]
+    for fallback_dir in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"):
+        if fallback_dir not in search_dirs:
+            search_dirs.append(fallback_dir)
+
+    for directory in search_dirs:
+        candidate = os.path.join(directory, "multica")
+        if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+            continue
+        real = os.path.realpath(candidate)
+        if real == self_real or real in seen:
+            continue
+        seen.add(real)
+        return candidate
+
+    raise FileNotFoundError(
+        "multica shim could not locate the real `multica` binary in PATH. "
+        "Install multica CLI or set MULTICA_REAL_BIN."
+    )
+
+
+def find_task_workdir(start: Path) -> Optional[Path]:
+    cur = start.resolve()
+    while True:
+        marker = cur / ".multica" / "daemon_task_context.json"
+        if marker.is_file():
+            return cur
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _load_valid_multica_env(
+    env_file: Path, *, expected_field: str, expected_value: str
+) -> Optional[dict[str, str]]:
+    if not env_file.is_file():
+        return None
+    try:
+        st = env_file.stat()
+        if st.st_uid != os.getuid():
+            return None
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            return None
+        data = json.loads(env_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+    if data.get(expected_field) != expected_value:
+        return None
+    pid = data.get("pid")
+    if not isinstance(pid, int) or not pid_alive(pid):
+        return None
+
+    raw_env = data.get("env")
+    if not isinstance(raw_env, dict):
+        return None
+    return {
+        k: v
+        for k, v in raw_env.items()
+        if isinstance(k, str) and isinstance(v, str) and k.startswith("MULTICA_")
+    }
+
+
+def resolve_bridge_env(argv: list[str], env: dict[str, str]) -> Optional[dict[str, str]]:
+    thread_id = env.get("T3CODE_THREAD_ID", "").strip()
+    if thread_id:
+        tid_hash = hashlib.sha256(thread_id.encode("utf-8")).hexdigest()
+        found = _load_valid_multica_env(
+            ENV_STATE_DIR / f"thread-{tid_hash}.json",
+            expected_field="thread_id",
+            expected_value=thread_id,
+        )
+        if found:
+            return found
+
+    task_dir = find_task_workdir(Path.cwd())
+    if task_dir is not None:
+        key = hashlib.sha256(str(task_dir).encode("utf-8")).hexdigest()
+        found = _load_valid_multica_env(
+            ENV_STATE_DIR / f"{key}.json",
+            expected_field="workdir",
+            expected_value=str(task_dir),
+        )
+        if found:
+            return found
+
+    if thread_id:
+        for arg in argv:
+            candidate = arg.strip()
+            if UUID_RE.fullmatch(candidate):
+                lower = candidate.lower()
+                found = _load_valid_multica_env(
+                    ENV_STATE_DIR / f"issue-{lower}.json",
+                    expected_field="issue_id",
+                    expected_value=lower,
+                )
+                if found:
+                    return found
+
+    return None
+
+
+def main() -> None:
+    env = os.environ.copy()
+    real_multica = resolve_real_multica(env)
+    if not env.get("MULTICA_TOKEN", "").startswith("mat_"):
+        injected = resolve_bridge_env(sys.argv[1:], env)
+        if injected:
+            env.update(injected)
+    os.execve(real_multica, [real_multica, *sys.argv[1:]], env)
+
+
+if __name__ == "__main__":
+    main()

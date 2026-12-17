@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Antigravity PreInvocation hook relay for `multica-t3-bridge`.
+"""Antigravity PreInvocation & Stop hook relay for `multica-t3-bridge`.
 
-Installed in `<t3-project>/.agents/hooks.json` so every Antigravity
-turn running under a T3 Code Multica project can receive mid-turn steering
-("引导") from `multica daemon`.
+Installed in `<t3-project>/.agents/hooks.json` for:
+  - `PreInvocation`: relays mid-turn steering ("引导") from `multica daemon`
+  - `Stop`: notifies `multica-t3-bridge` immediately on turn completion so the
+    bridge can sleep at ~0% CPU instead of polling Electron every second.
 
 Always prints one JSON object (`{}` on any miss/error) and exits 0 so model
 invocations are never blocked or broken.
@@ -77,6 +78,15 @@ def _load_steer_config(thread_id: str) -> Optional[dict]:
     return {"proxy_url": proxy_url, "proxy_token": proxy_token}
 
 
+def _is_stop_event(payload: dict) -> bool:
+    ev = str(payload.get("hookEventName") or "").strip()
+    if ev == "Stop":
+        return True
+    if not ev and ("terminationReason" in payload or "fullyIdle" in payload):
+        return True
+    return False
+
+
 def _relay() -> str:
     thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip()
     if not thread_id:
@@ -100,11 +110,24 @@ def _relay() -> str:
     if cfg is None:
         return "{}"
 
-    req_body = json.dumps(
-        {"conversationId": conversation_id, "threadId": thread_id}
-    ).encode("utf-8")
+    if _is_stop_event(payload):
+        target_url = cfg["proxy_url"].rsplit("/", 1)[0] + "/stop"
+        req_payload = {
+            "conversationId": conversation_id,
+            "threadId": thread_id,
+            "fullyIdle": payload.get("fullyIdle"),
+            "terminationReason": payload.get("terminationReason", ""),
+            "error": payload.get("error", ""),
+        }
+        timeout = 3
+    else:
+        target_url = cfg["proxy_url"]
+        req_payload = {"conversationId": conversation_id, "threadId": thread_id}
+        timeout = HTTP_TIMEOUT_SECONDS
+
+    req_body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
-        cfg["proxy_url"],
+        target_url,
         data=req_body,
         headers={
             "Content-Type": "application/json",
@@ -113,7 +136,7 @@ def _relay() -> str:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return "{}"
             body = resp.read(1024 * 1024).decode("utf-8")

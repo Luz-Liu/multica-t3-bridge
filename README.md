@@ -22,7 +22,7 @@ flowchart LR
     CLI --> T3["t3_client -> T3 Code Server"]
     T3 --> AG["T3 Agent 线程"]
     AG -.->|~/.zshenv 1行 source env.zsh| EH["multica-t3-env-hook"]
-    AG -.->|PreInvocation hooks.json| SH["multica-t3-steer-hook"]
+    AG -.->|PreInvocation + Stop hooks.json| SH["multica-t3-steer-hook"]
     EH -.-> ENV
     SH -.-> ST
 ```
@@ -90,7 +90,7 @@ python3 tests/doctor.py
 | `T3_BRIDGE_STEER` | `1` | 设为 `0` 可关闭 mid-turn steering 代理与 hook 注入 |
 | `T3_BRIDGE_ENV_ALLOWLIST` | 空（默认转发 `MULTICA_*` + 排除系统变量） | 严格白名单模式，逗号分隔键名或前缀通配（如 `TEAM_*,CUSTOM_KEY`） |
 | `T3_BRIDGE_HOOKS` / `T3_BRIDGE_HOOK_TIMEOUT` | `hooks.d/*` / `12` 秒 | 额外前置插件路径（`:` 分隔）与单插件超时 |
-| `T3_BRIDGE_POLL_INTERVAL` | 渐进 `2s → 3s → 5s` | 覆盖状态轮询间隔（秒），默认渐进退避以降低多任务并发 CPU 占用 |
+| `T3_BRIDGE_POLL_INTERVAL` | `Stop` 推送 + 30s 兜底（其他 Provider `2s→3s→5s`） | 显式覆盖轮询间隔（秒） |
 | `T3_BRIDGE_NODE` / `T3_BRIDGE_BIN` / `T3_BRIDGE_BASE_DIR` | 自动探测 `/Applications` | 自定义 T3 Code 路径或数据目录 |
 | `MULTICA_REAL_BIN` | 自动从 `PATH` 探测 | 显式指定真实 `multica` 二进制路径 |
 
@@ -112,7 +112,7 @@ python3 tests/doctor.py
 - **取消/超时不自动中断 T3 线程**：当前 T3 CLI 尚未提供独立的 `t3 thread interrupt` 子命令；在 Multica 侧取消任务或超时后，Bridge 会立即退出并在日志打印对应 `threadId`，如需彻底中止请直接在 T3 Code 桌面端点击停止。
 - **Steer 强耦合 Antigravity 私有钩子协议**：运行中实时引导依赖 Antigravity 的 `PreInvocation` hook 与 Multica daemon 的内部 transcript 约定——切换到 Claude / Codex Provider 时不生效，上游协议变更也可能静默降级（默认 fail-open 不影响主流程，也可用 `T3_BRIDGE_STEER=0` 关闭）。
 - **软隔离而非 OS 级沙箱**：各并发任务通过独立 `workdir` 与独占 `$TMPDIR` 做目录级隔离，但 Agent 进程仍运行在宿主机 T3 Code 中、具备当前 macOS 用户权限，并非容器硬沙箱。
-- **过程观测以 T3 Code 为主**：Bridge 通过 `t3 thread show` 轮询同步状态，实时推理与命令输出都在 T3 Code 查看；Multica Web UI 侧仅在任务结束时收到最终汇总回复。
+- **过程观测以 T3 Code 为主**：Antigravity 默认通过 `Stop` 生命周期钩子毫秒级推送完成事件（运行期 `0%` 轮询 CPU，仅保留 30 秒低频兜底；其他 Provider 自动回退 `2→3→5s` 渐进轮询）；实时推理与命令输出在 T3 Code 查看，Multica Web UI 侧在结束时收到最终汇总回复。
 - **Shell 与平台**：当前支持 macOS + `zsh`（`shell/env.zsh` 依赖 `~/.zshenv`）；如使用 `bash`/`fish`，可保留 `~/.local/bin/multica` shim（不依赖 zsh）。
 
 ---

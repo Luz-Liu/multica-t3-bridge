@@ -1,4 +1,4 @@
-"""Optional mid-turn steering proxy and T3 project PreInvocation hook helper."""
+"""Loopback HTTP server for Antigravity PreInvocation (steer) & Stop (completion push) hooks."""
 
 from __future__ import annotations
 
@@ -50,65 +50,68 @@ def publish_steer_state(
     return target
 
 
-def ensure_t3_steer_hook(project_target: str, task_workdir: str) -> None:
-    """Install PreInvocation hook in T3's project dir (never in Multica's workdir)."""
-    if not steer_enabled():
-        return
+def ensure_t3_steer_hook(project_target: str, task_workdir: str) -> bool:
+    """Install PreInvocation + Stop hooks in T3's project dir (never in Multica's workdir).
+
+    Returns True if `.agents/hooks.json` has both hooks registered.
+    """
     if not config.is_path_like(project_target) or not config.STEER_HOOK_BIN.is_file():
-        return
+        return False
     if os.path.realpath(project_target) == os.path.realpath(task_workdir):
-        return
+        return False
 
     hooks_path = Path(project_target) / ".agents" / "hooks.json"
     hook_cmd = str(config.STEER_HOOK_BIN)
     entry = {"type": "command", "command": hook_cmd, "timeout": 10}
 
     try:
+        data: dict = {}
         if hooks_path.is_file():
-            raw = hooks_path.read_text(encoding="utf-8")
-            if hook_cmd in raw:
-                return
-            data = json.loads(raw)
-            if not isinstance(data, dict):
-                return
-            hooks_section = data.setdefault("hooks", {})
-            if not isinstance(hooks_section, dict):
-                return
-            pre = hooks_section.setdefault("PreInvocation", [])
-            if not isinstance(pre, list):
-                return
-            pre.append(entry)
+            loaded = json.loads(hooks_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                return False
+            data = loaded
+
+        hooks_section = data.setdefault("hooks", {})
+        if not isinstance(hooks_section, dict):
+            return False
+
+        changed = False
+        for event_name in ("PreInvocation", "Stop"):
+            handlers = hooks_section.setdefault(event_name, [])
+            if not isinstance(handlers, list):
+                return False
+            if not any(
+                isinstance(x, dict) and x.get("command") == hook_cmd
+                for x in handlers
+            ):
+                handlers.append(dict(entry))
+                changed = True
+
+        if changed or not hooks_path.is_file():
+            hooks_path.parent.mkdir(parents=True, exist_ok=True)
             hooks_path.write_text(
                 json.dumps(data, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
-            return
-
-        hooks_path.parent.mkdir(parents=True, exist_ok=True)
-        hooks_path.write_text(
-            json.dumps(
-                {"hooks": {"PreInvocation": [entry]}},
-                indent=2,
-                ensure_ascii=False,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        return True
     except (OSError, json.JSONDecodeError):
-        return
+        return False
 
 
 class SteerProxyServer:
-    """Loopback HTTP proxy translating Antigravity ACP PreInvocation hooks
-    into Multica daemon steering requests + synthetic transcript receipts."""
+    """Loopback HTTP server handling:
+    - POST /hook : Antigravity PreInvocation (mid-turn steering + hook liveness proof)
+    - POST /stop : Antigravity Stop (instant event-driven completion push)
+    """
 
     def __init__(
         self,
         *,
-        daemon_url: str,
-        daemon_token: str,
-        app_data_dir: Path,
-        stream_json: bool,
+        daemon_url: str = "",
+        daemon_token: str = "",
+        app_data_dir: Optional[Path] = None,
+        stream_json: bool = False,
         on_user_input_step: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.daemon_url = daemon_url
@@ -124,6 +127,21 @@ class SteerProxyServer:
         self._thread: Optional[threading.Thread] = None
         self.url: str = ""
 
+        # Event-driven push state (read by poll_thread_until_done).
+        self.stop_event = threading.Event()
+        self._hook_confirmed = False
+        self._last_stop_fully_idle: Optional[bool] = None
+
+    @property
+    def hook_confirmed(self) -> bool:
+        with self._lock:
+            return self._hook_confirmed
+
+    @property
+    def last_stop_fully_idle(self) -> Optional[bool]:
+        with self._lock:
+            return self._last_stop_fully_idle
+
     def start(self) -> None:
         proxy = self
 
@@ -132,7 +150,7 @@ class SteerProxyServer:
                 return
 
             def do_POST(self) -> None:  # noqa: N802
-                if self.path != "/hook":
+                if self.path not in ("/hook", "/stop"):
                     self.send_response(404)
                     self.end_headers()
                     return
@@ -157,7 +175,11 @@ class SteerProxyServer:
                     self.send_response(400)
                     self.end_headers()
                     return
-                reply = proxy.handle_hook(req_obj if isinstance(req_obj, dict) else {})
+                payload = req_obj if isinstance(req_obj, dict) else {}
+                if self.path == "/stop":
+                    reply = proxy.handle_stop(payload)
+                else:
+                    reply = proxy.handle_hook(payload)
                 body = json.dumps(reply, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -181,6 +203,8 @@ class SteerProxyServer:
             self._thread_id = thread_id
 
     def _write_transcript_receipt(self, thread_id: str, messages: list[str]) -> None:
+        if self.app_data_dir is None:
+            return
         transcript_path = (
             self.app_data_dir
             / "brain"
@@ -199,6 +223,30 @@ class SteerProxyServer:
             fh.flush()
             os.fsync(fh.fileno())
 
+    def handle_stop(self, req_obj: dict) -> dict:
+        acp_conv_id = str(req_obj.get("conversationId") or "").strip()
+        if not acp_conv_id:
+            return {}
+
+        fully_idle = req_obj.get("fullyIdle")
+        with self._lock:
+            if not self._thread_id:
+                return {}
+            if self._locked_acp_conv_id is None:
+                self._locked_acp_conv_id = acp_conv_id
+            elif self._locked_acp_conv_id != acp_conv_id:
+                # Subagent stopping inside the same T3 thread: do not wake parent.
+                return {}
+            self._hook_confirmed = True
+            self._last_stop_fully_idle = (
+                fully_idle if isinstance(fully_idle, bool) else None
+            )
+
+        # Only wake immediately when all background tasks are done (`fullyIdle` is not False).
+        if fully_idle is not False:
+            self.stop_event.set()
+        return {}
+
     def handle_hook(self, req_obj: dict) -> dict:
         acp_conv_id = str(req_obj.get("conversationId") or "").strip()
         if not acp_conv_id:
@@ -213,6 +261,10 @@ class SteerProxyServer:
             elif self._locked_acp_conv_id != acp_conv_id:
                 # Subagent conversation inside the same T3 thread: do not steal parent steer.
                 return {}
+            self._hook_confirmed = True
+
+        if not self.daemon_url or not self.daemon_token:
+            return {}
 
         forward_body = json.dumps({"conversationId": thread_id}).encode("utf-8")
         req = urllib.request.Request(

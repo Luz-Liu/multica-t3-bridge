@@ -208,16 +208,20 @@ for raw in sys.argv[2:]:
     hooks = data.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         hooks = data["hooks"] = {}
-    pre = hooks.setdefault("PreInvocation", [])
-    if not isinstance(pre, list):
-        pre = hooks["PreInvocation"] = []
-    if not any(isinstance(x, dict) and x.get("command") == hook_cmd for x in pre):
-        pre.append(entry)
+    changed = False
+    for event_name in ("PreInvocation", "Stop"):
+        handlers = hooks.setdefault(event_name, [])
+        if not isinstance(handlers, list):
+            handlers = hooks[event_name] = []
+        if not any(isinstance(x, dict) and x.get("command") == hook_cmd for x in handlers):
+            handlers.append(dict(entry))
+            changed = True
+    if changed or not hooks_path.is_file():
         hooks_path.parent.mkdir(parents=True, exist_ok=True)
         hooks_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(f"      Registered steer hook in {hooks_path}")
+        print(f"      Registered PreInvocation + Stop hooks in {hooks_path}")
     else:
-        print(f"      Steer hook already registered in {hooks_path}")
+        print(f"      PreInvocation + Stop hooks already registered in {hooks_path}")
 PY
 else
   echo "      No existing ~/.t3/projects/multica* directories yet (bridge will auto-register on first run)."

@@ -327,6 +327,44 @@ class BridgeTestSuite(unittest.TestCase):
                     check=True,
                 )
                 self.assertEqual(json.loads(r_sub.stdout), {})
+                self.assertTrue(proxy.hook_confirmed)
+                self.assertFalse(proxy.stop_event.is_set())
+
+                # Subagent Stop must NOT wake parent.
+                r_sub_stop = subprocess.run(
+                    [str(REPO_ROOT / "bin" / "multica-t3-steer-hook")],
+                    input=json.dumps({"hookEventName": "Stop", "conversationId": "acp-subagent-2", "fullyIdle": True}),
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(json.loads(r_sub_stop.stdout), {})
+                self.assertFalse(proxy.stop_event.is_set())
+
+                # Parent Stop with fullyIdle=False (background tasks still running) must NOT wake early.
+                r_busy_stop = subprocess.run(
+                    [str(REPO_ROOT / "bin" / "multica-t3-steer-hook")],
+                    input=json.dumps({"hookEventName": "Stop", "conversationId": "acp-parent-1", "fullyIdle": False}),
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(json.loads(r_busy_stop.stdout), {})
+                self.assertFalse(proxy.stop_event.is_set())
+
+                # Parent Stop with fullyIdle=True MUST wake immediately!
+                r_idle_stop = subprocess.run(
+                    [str(REPO_ROOT / "bin" / "multica-t3-steer-hook")],
+                    input=json.dumps({"hookEventName": "Stop", "conversationId": "acp-parent-1", "fullyIdle": True, "terminationReason": "NO_TOOL_CALL"}),
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(json.loads(r_idle_stop.stdout), {})
+                self.assertTrue(proxy.stop_event.is_set())
             finally:
                 proxy.close()
                 daemon.shutdown()
@@ -472,14 +510,66 @@ class BridgeTestSuite(unittest.TestCase):
             self.assertEqual(t3_client.adaptive_poll_interval(0.0), 2.0)
             self.assertEqual(t3_client.adaptive_poll_interval(30.0), 3.0)
             self.assertEqual(t3_client.adaptive_poll_interval(180.0), 5.0)
+            self.assertEqual(t3_client.adaptive_poll_interval(0.0, push_confirmed=True), 30.0)
 
             os.environ["T3_BRIDGE_POLL_INTERVAL"] = "1.5"
-            self.assertEqual(t3_client.adaptive_poll_interval(180.0), 1.5)
+            self.assertEqual(t3_client.adaptive_poll_interval(180.0, push_confirmed=True), 1.5)
         finally:
             if old is None:
                 os.environ.pop("T3_BRIDGE_POLL_INTERVAL", None)
             else:
                 os.environ["T3_BRIDGE_POLL_INTERVAL"] = old
+
+    def test_stop_hook_push_wakes_poll_immediately(self) -> None:
+        import time
+
+        tid = "mcp:22222222-3333-4444-5555-666666666666"
+        run1 = f"run:thread:{tid}:ordinal:1"
+        stop_ev = threading.Event()
+        show_calls = 0
+
+        def fake_run_t3(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+            nonlocal show_calls
+            if args[:2] == ["thread", "show"]:
+                show_calls += 1
+                return 0, json.dumps({
+                    "thread": {"threadId": tid, "status": "completed", "latestRunId": run1, "activeRunId": None, "pendingRequestCount": 0},
+                    "messages": [{"role": "assistant", "runId": run1, "text": "Instant push reply"}],
+                }), ""
+            if args[:2] == ["thread", "list"]:
+                return 0, json.dumps([{"threadId": tid, "pendingBackgroundTasks": [], "blockedOnThreadWait": False}]), ""
+            raise AssertionError(f"unexpected args: {args}")
+
+        def trigger_stop() -> None:
+            time.sleep(0.05)
+            stop_ev.set()
+
+        orig_run = t3_client.run_t3
+        orig_settle = t3_client.STOP_PUSH_SETTLE_SECONDS
+        try:
+            t3_client.run_t3 = fake_run_t3
+            t3_client.STOP_PUSH_SETTLE_SECONDS = 0.0
+            t = threading.Thread(target=trigger_stop, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            outcome, reply, err = t3_client.poll_thread_until_done(
+                tid,
+                run1,
+                project_target="/tmp/fake-proj",
+                deadline=None,
+                stop_event=stop_ev,
+                is_push_confirmed=lambda: True,
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            t3_client.run_t3 = orig_run
+            t3_client.STOP_PUSH_SETTLE_SECONDS = orig_settle
+
+        self.assertEqual(outcome, "completed")
+        self.assertEqual(reply, "Instant push reply")
+        self.assertEqual(err, "")
+        self.assertEqual(show_calls, 1)
+        self.assertLess(elapsed, 1.0)  # Woke immediately instead of sleeping 30s!
 
 
 if __name__ == "__main__":

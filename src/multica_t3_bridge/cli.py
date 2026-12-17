@@ -293,18 +293,22 @@ def main(argv: list[str]) -> int:
 
         daemon_hook_url = os.environ.get("MULTICA_ANTIGRAVITY_HOOK_URL", "").strip()
         daemon_hook_token = os.environ.get("MULTICA_ANTIGRAVITY_HOOK_TOKEN", "").strip()
-        if steer.steer_enabled() and daemon_hook_url and daemon_hook_token:
-            temp_app_data = Path(tempfile.mkdtemp(prefix="multica-t3-appdata-"))
-            try:
-                os.chmod(temp_app_data, 0o700)
-            except OSError:
-                pass
-            _active_temp_dirs.append(temp_app_data)
-            env_bridge.write_log_line(log_file, f"CLI app data directory: {temp_app_data}")
+        want_steer = steer.steer_enabled() and bool(daemon_hook_url and daemon_hook_token)
+        want_proxy = want_steer or (provider == "antigravity")
+        if want_proxy:
+            temp_app_data: Optional[Path] = None
+            if want_steer:
+                temp_app_data = Path(tempfile.mkdtemp(prefix="multica-t3-appdata-"))
+                try:
+                    os.chmod(temp_app_data, 0o700)
+                except OSError:
+                    pass
+                _active_temp_dirs.append(temp_app_data)
+                env_bridge.write_log_line(log_file, f"CLI app data directory: {temp_app_data}")
 
             proxy = steer.SteerProxyServer(
-                daemon_url=daemon_hook_url,
-                daemon_token=daemon_hook_token,
+                daemon_url=daemon_hook_url if want_steer else "",
+                daemon_token=daemon_hook_token if want_steer else "",
                 app_data_dir=temp_app_data,
                 stream_json=stream_json,
                 on_user_input_step=_emit_steer_user_input,
@@ -349,7 +353,7 @@ def main(argv: list[str]) -> int:
                 tracked_files=_active_state_files,
             )
 
-        steer.ensure_t3_steer_hook(project_target, cwd)
+        hooks_ready = steer.ensure_t3_steer_hook(project_target, cwd)
 
         effective_prompt = build_effective_prompt(
             prompt,
@@ -475,6 +479,12 @@ def main(argv: list[str]) -> int:
             run_id,
             project_target=project_target,
             deadline=deadline,
+            stop_event=proxy.stop_event if proxy is not None else None,
+            is_push_confirmed=(
+                (lambda: hooks_ready and proxy is not None and proxy.hook_confirmed)
+                if proxy is not None
+                else None
+            ),
         )
         duration = round(time.monotonic() - started, 3)
 

@@ -123,11 +123,15 @@ def main() -> int:
             if hf.is_file():
                 try:
                     data = json.loads(hf.read_text(encoding="utf-8"))
-                    pre = data.get("hooks", {}).get("PreInvocation", [])
-                    ok = any(isinstance(x, dict) and "multica-t3-steer-hook" in str(x.get("command", "")) for x in pre)
+                    hooks_obj = data.get("hooks", {})
+                    pre = hooks_obj.get("PreInvocation", [])
+                    stop = hooks_obj.get("Stop", [])
+                    has_pre = any(isinstance(x, dict) and "multica-t3-steer-hook" in str(x.get("command", "")) for x in pre)
+                    has_stop = any(isinstance(x, dict) and "multica-t3-steer-hook" in str(x.get("command", "")) for x in stop)
+                    ok = has_pre and has_stop
                 except (OSError, json.JSONDecodeError):
                     ok = False
-            check(f"steer hook ({proj.name})", ok, str(hf), warn_only=True)
+            check(f"steer+stop hooks ({proj.name})", ok, str(hf), warn_only=True)
 
     return 1 if failures else 0
 

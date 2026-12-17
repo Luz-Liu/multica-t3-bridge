@@ -6,15 +6,20 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from . import config
 
 POLL_INTERVAL_SECONDS = 2.0
 POLL_INTERVAL_MID_SECONDS = 3.0
 POLL_INTERVAL_LONG_SECONDS = 5.0
+POLL_PUSH_FALLBACK_SECONDS = 30.0
+STOP_PUSH_SETTLE_SECONDS = 0.4
+STOP_PUSH_FAST_RECHECK_SECONDS = 1.0
+STOP_PUSH_FAST_RECHECKS = 5
 POLL_ERROR_BACKOFF_CAP_SECONDS = 8.0
 POLL_TRANSIENT_ERROR_BUDGET_SECONDS = 60.0
 MAX_CONSECUTIVE_POLL_ERRORS = 5
@@ -22,8 +27,12 @@ START_RETRY_BUDGET_SECONDS = 45.0
 START_RETRY_BACKOFF_CAP_SECONDS = 5.0
 
 
-def adaptive_poll_interval(elapsed_seconds: float) -> float:
-    """Return adaptive polling interval (`2s -> 3s -> 5s`) to reduce Electron CLI cold starts."""
+def adaptive_poll_interval(
+    elapsed_seconds: float,
+    *,
+    push_confirmed: bool = False,
+) -> float:
+    """Return polling interval (`30s` heartbeat when Stop-hook push is live, else `2s -> 3s -> 5s`)."""
     override = os.environ.get("T3_BRIDGE_POLL_INTERVAL", "").strip()
     if override:
         try:
@@ -34,6 +43,8 @@ def adaptive_poll_interval(elapsed_seconds: float) -> float:
             pass
     if POLL_INTERVAL_SECONDS < 1.0:
         return POLL_INTERVAL_SECONDS
+    if push_confirmed:
+        return POLL_PUSH_FALLBACK_SECONDS
     if elapsed_seconds < 15.0:
         return POLL_INTERVAL_SECONDS
     if elapsed_seconds < 120.0:
@@ -393,27 +404,77 @@ def _has_pending_background_activity(
     return False
 
 
+def _wait_or_sleep(
+    delay: float,
+    deadline: Optional[float],
+    stop_event: Optional[threading.Event],
+) -> tuple[bool, bool]:
+    """Wait up to `delay` seconds, returning `(within_deadline, woke_by_stop_event)`."""
+    if stop_event is not None and stop_event.is_set():
+        return (deadline is None or time.monotonic() < deadline), True
+    if delay <= 0:
+        return (deadline is None or time.monotonic() < deadline), False
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, False
+        delay = min(delay, remaining)
+    if stop_event is not None:
+        woke = stop_event.wait(timeout=delay)
+        return (deadline is None or time.monotonic() < deadline), woke
+    time.sleep(delay)
+    return (deadline is None or time.monotonic() < deadline), False
+
+
 def poll_thread_until_done(
     thread_id: str,
     run_id: str,
     *,
     project_target: str = "",
     deadline: Optional[float],
+    stop_event: Optional[threading.Event] = None,
+    is_push_confirmed: Optional[Callable[[], bool]] = None,
 ) -> tuple[str, str, str]:
-    """Poll `t3 thread show --json` until `run_id` (and any background-task wakeups) finish."""
+    """Wait until `run_id` (and any background-task wakeups) finish.
+
+    When Antigravity's `Stop` hook push is live (`stop_event` + `is_push_confirmed`),
+    sleeps at 0% CPU on `stop_event` with a 30s fallback heartbeat and wakes within
+    milliseconds when the agent finishes.
+    """
     current_run_id = run_id
     target_ord = _run_ordinal(current_run_id)
     awaiting_bg_wakeup = False
     bg_grace_checks = 0
+    fast_rechecks_left = 0
     consecutive_errors = 0
     transient_errors = 0
     transient_error_since: Optional[float] = None
     poll_started = time.monotonic()
-    next_sleep = adaptive_poll_interval(0.0)
+
+    def _compute_next_sleep() -> float:
+        nonlocal fast_rechecks_left
+        if fast_rechecks_left > 0:
+            fast_rechecks_left -= 1
+            return min(STOP_PUSH_FAST_RECHECK_SECONDS, POLL_INTERVAL_SECONDS) if POLL_INTERVAL_SECONDS < 1.0 else STOP_PUSH_FAST_RECHECK_SECONDS
+        confirmed = bool(is_push_confirmed and is_push_confirmed())
+        return adaptive_poll_interval(
+            time.monotonic() - poll_started,
+            push_confirmed=confirmed,
+        )
+
+    next_sleep = _compute_next_sleep()
 
     while True:
-        if not _sleep_until(next_sleep, deadline):
+        within_deadline, woke_by_push = _wait_or_sleep(next_sleep, deadline, stop_event)
+        if not within_deadline:
             return "timeout", "", "deadline exceeded"
+
+        if woke_by_push and stop_event is not None:
+            stop_event.clear()
+            fast_rechecks_left = STOP_PUSH_FAST_RECHECKS
+            settle = STOP_PUSH_SETTLE_SECONDS if POLL_INTERVAL_SECONDS >= 1.0 else 0.0
+            if settle > 0 and not _sleep_until(settle, deadline):
+                return "timeout", "", "deadline exceeded"
 
         remaining = None
         if deadline is not None:
@@ -444,7 +505,7 @@ def poll_thread_until_done(
                 continue
 
             consecutive_errors += 1
-            next_sleep = adaptive_poll_interval(time.monotonic() - poll_started)
+            next_sleep = _compute_next_sleep()
             if consecutive_errors >= MAX_CONSECUTIVE_POLL_ERRORS:
                 return "failed", "", detail
             continue
@@ -452,7 +513,7 @@ def poll_thread_until_done(
         show = extract_json_object(out)
         if not isinstance(show, dict):
             consecutive_errors += 1
-            next_sleep = adaptive_poll_interval(time.monotonic() - poll_started)
+            next_sleep = _compute_next_sleep()
             if consecutive_errors >= MAX_CONSECUTIVE_POLL_ERRORS:
                 return "failed", "", "invalid JSON from t3 thread show"
             continue
@@ -460,7 +521,7 @@ def poll_thread_until_done(
         consecutive_errors = 0
         transient_errors = 0
         transient_error_since = None
-        next_sleep = adaptive_poll_interval(time.monotonic() - poll_started)
+        next_sleep = _compute_next_sleep()
         thread = show.get("thread")
         if not isinstance(thread, dict):
             continue

@@ -12,12 +12,33 @@ from typing import Optional
 
 from . import config
 
-POLL_INTERVAL_SECONDS = 1.0
-POLL_ERROR_BACKOFF_CAP_SECONDS = 5.0
+POLL_INTERVAL_SECONDS = 2.0
+POLL_INTERVAL_MID_SECONDS = 3.0
+POLL_INTERVAL_LONG_SECONDS = 5.0
+POLL_ERROR_BACKOFF_CAP_SECONDS = 8.0
 POLL_TRANSIENT_ERROR_BUDGET_SECONDS = 60.0
 MAX_CONSECUTIVE_POLL_ERRORS = 5
 START_RETRY_BUDGET_SECONDS = 45.0
 START_RETRY_BACKOFF_CAP_SECONDS = 5.0
+
+
+def adaptive_poll_interval(elapsed_seconds: float) -> float:
+    """Return adaptive polling interval (`2s -> 3s -> 5s`) to reduce Electron CLI cold starts."""
+    override = os.environ.get("T3_BRIDGE_POLL_INTERVAL", "").strip()
+    if override:
+        try:
+            val = float(override)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    if POLL_INTERVAL_SECONDS < 1.0:
+        return POLL_INTERVAL_SECONDS
+    if elapsed_seconds < 15.0:
+        return POLL_INTERVAL_SECONDS
+    if elapsed_seconds < 120.0:
+        return POLL_INTERVAL_MID_SECONDS
+    return POLL_INTERVAL_LONG_SECONDS
 
 RUN_ORDINAL_RE = re.compile(r":ordinal:(\d+)$")
 
@@ -387,7 +408,8 @@ def poll_thread_until_done(
     consecutive_errors = 0
     transient_errors = 0
     transient_error_since: Optional[float] = None
-    next_sleep = POLL_INTERVAL_SECONDS
+    poll_started = time.monotonic()
+    next_sleep = adaptive_poll_interval(0.0)
 
     while True:
         if not _sleep_until(next_sleep, deadline):
@@ -422,7 +444,7 @@ def poll_thread_until_done(
                 continue
 
             consecutive_errors += 1
-            next_sleep = POLL_INTERVAL_SECONDS
+            next_sleep = adaptive_poll_interval(time.monotonic() - poll_started)
             if consecutive_errors >= MAX_CONSECUTIVE_POLL_ERRORS:
                 return "failed", "", detail
             continue
@@ -430,7 +452,7 @@ def poll_thread_until_done(
         show = extract_json_object(out)
         if not isinstance(show, dict):
             consecutive_errors += 1
-            next_sleep = POLL_INTERVAL_SECONDS
+            next_sleep = adaptive_poll_interval(time.monotonic() - poll_started)
             if consecutive_errors >= MAX_CONSECUTIVE_POLL_ERRORS:
                 return "failed", "", "invalid JSON from t3 thread show"
             continue
@@ -438,7 +460,7 @@ def poll_thread_until_done(
         consecutive_errors = 0
         transient_errors = 0
         transient_error_since = None
-        next_sleep = POLL_INTERVAL_SECONDS
+        next_sleep = adaptive_poll_interval(time.monotonic() - poll_started)
         thread = show.get("thread")
         if not isinstance(thread, dict):
             continue

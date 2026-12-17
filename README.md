@@ -90,6 +90,7 @@ python3 tests/doctor.py
 | `T3_BRIDGE_STEER` | `1` | 设为 `0` 可关闭 mid-turn steering 代理与 hook 注入 |
 | `T3_BRIDGE_ENV_ALLOWLIST` | 空（默认转发 `MULTICA_*` + 排除系统变量） | 严格白名单模式，逗号分隔键名或前缀通配（如 `TEAM_*,CUSTOM_KEY`） |
 | `T3_BRIDGE_HOOKS` / `T3_BRIDGE_HOOK_TIMEOUT` | `hooks.d/*` / `12` 秒 | 额外前置插件路径（`:` 分隔）与单插件超时 |
+| `T3_BRIDGE_POLL_INTERVAL` | 渐进 `2s → 3s → 5s` | 覆盖状态轮询间隔（秒），默认渐进退避以降低多任务并发 CPU 占用 |
 | `T3_BRIDGE_NODE` / `T3_BRIDGE_BIN` / `T3_BRIDGE_BASE_DIR` | 自动探测 `/Applications` | 自定义 T3 Code 路径或数据目录 |
 | `MULTICA_REAL_BIN` | 自动从 `PATH` 探测 | 显式指定真实 `multica` 二进制路径 |
 

@@ -465,6 +465,22 @@ class BridgeTestSuite(unittest.TestCase):
         self.assertEqual(reply, "Final answer after background task")
         self.assertEqual(err, "")
 
+    def test_adaptive_poll_interval(self) -> None:
+        old = os.environ.get("T3_BRIDGE_POLL_INTERVAL")
+        try:
+            os.environ.pop("T3_BRIDGE_POLL_INTERVAL", None)
+            self.assertEqual(t3_client.adaptive_poll_interval(0.0), 2.0)
+            self.assertEqual(t3_client.adaptive_poll_interval(30.0), 3.0)
+            self.assertEqual(t3_client.adaptive_poll_interval(180.0), 5.0)
+
+            os.environ["T3_BRIDGE_POLL_INTERVAL"] = "1.5"
+            self.assertEqual(t3_client.adaptive_poll_interval(180.0), 1.5)
+        finally:
+            if old is None:
+                os.environ.pop("T3_BRIDGE_POLL_INTERVAL", None)
+            else:
+                os.environ["T3_BRIDGE_POLL_INTERVAL"] = old
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

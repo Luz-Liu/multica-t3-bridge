@@ -71,9 +71,7 @@ install_pkg() {
     if [[ -d "$dst" && ! -L "$dst" ]]; then
       rm -rf "$dst"
     fi
-    local tmp="${dst}.tmp.$$"
-    ln -s "$src" "$tmp"
-    mv -f "$tmp" "$dst"
+    ln -sfn "$src" "$dst"
   else
     local tmp="${dst}.tmp.$$"
     rm -rf "$tmp"

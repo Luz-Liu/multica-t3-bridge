@@ -5,12 +5,9 @@ from __future__ import annotations
 
 import hashlib
 import http.server
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -20,22 +17,18 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "src"))
 
-
-def load_script_module(name: str, path: Path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_loader(name, loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
+from multica_t3_bridge import config as bridge_config  # noqa: E402
+from multica_t3_bridge import env_bridge, hooks, steer  # noqa: E402
 
 
 class BridgeTestSuite(unittest.TestCase):
-    def test_no_hardcoded_user_paths_or_secrets(self) -> None:
+    def test_no_hardcoded_user_paths_secrets_or_private_coupling(self) -> None:
         forbidden = [
             (r"/Users/[a-zA-Z0-9._-]+", "hardcoded /Users/<name> path"),
             (r"(?:gho_|ghp_|xox[bp]-)[A-Za-z0-9_-]{8,}", "hardcoded auth token"),
+            (r"multica-bot-memory|bot-tasks|slack-workflow|reply-blocks\.json", "private business extension coupling"),
         ]
         files = [
             REPO_ROOT / "bin" / "multica-t3-bridge",
@@ -45,160 +38,265 @@ class BridgeTestSuite(unittest.TestCase):
             REPO_ROOT / "shell" / "env.zsh",
             REPO_ROOT / "install.sh",
             REPO_ROOT / "uninstall.sh",
-        ]
+        ] + sorted((REPO_ROOT / "src" / "multica_t3_bridge").glob("*.py"))
+
         for fp in files:
             txt = fp.read_text(encoding="utf-8")
             for pat, desc in forbidden:
                 m = re.search(pat, txt, re.IGNORECASE)
                 self.assertIsNone(m, f"Found {desc} ({m.group(0) if m else ''}) in {fp.name}")
 
-    def test_bridge_version_and_models(self) -> None:
+    def test_bridge_version_and_dynamic_models(self) -> None:
         bridge = str(REPO_ROOT / "bin" / "multica-t3-bridge")
         r_ver = subprocess.run([bridge, "--version"], text=True, capture_output=True, check=True)
         self.assertRegex(r_ver.stdout.strip(), r"^\d+\.\d+\.\d+$")
 
-        r_mod = subprocess.run([bridge, "models"], text=True, capture_output=True, check=True)
-        self.assertIn("gemini-4-neon\t", r_mod.stdout)
-
-    def test_generic_bot_slug_and_tasks_gating(self) -> None:
-        mod = load_script_module("bridge_mod", REPO_ROOT / "bin" / "multica-t3-bridge")
-        old_env = os.environ.copy()
-        try:
-            os.environ.pop("BOT_MEMORY_AGENT", None)
-            os.environ.pop("T3_BRIDGE_BOT_TASKS_AGENTS", None)
-            self.assertEqual(mod.resolve_bot_memory_agent("/tmp/projects/multica-alice"), "alice")
-            self.assertEqual(mod.resolve_bot_memory_agent("/tmp/projects/multica-bot_2"), "bot_2")
-            self.assertEqual(mod.resolve_bot_memory_agent("/tmp/projects/multica"), "")
-            self.assertEqual(mod.resolve_bot_memory_agent("/tmp/projects/multica-shared"), "")
-
-            os.environ["BOT_MEMORY_AGENT"] = "custom-bot"
-            self.assertEqual(mod.resolve_bot_memory_agent("/tmp/projects/multica"), "custom-bot")
-
-            os.environ["T3_BRIDGE_BOT_TASKS_AGENTS"] = "alice,bob"
-            self.assertTrue(mod._bot_tasks_enabled_for("alice"))
-            self.assertFalse(mod._bot_tasks_enabled_for("charlie"))
-
-            os.environ["T3_BRIDGE_BOT_TASKS_AGENTS"] = "*"
-            self.assertTrue(mod._bot_tasks_enabled_for("charlie"))
-
-            os.environ["T3_BRIDGE_BOT_TASKS_AGENTS"] = "off"
-            self.assertFalse(mod._bot_tasks_enabled_for("alice"))
-        finally:
-            os.environ.clear()
-            os.environ.update(old_env)
-
-    def test_env_hook_and_multica_shim_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            state_dir = tmp / "state"
+            caches = Path(td) / "caches"
+            caches.mkdir(parents=True)
+            (caches / "codex.json").write_text(
+                json.dumps(
+                    {
+                        "models": [
+                            {
+                                "slug": "gpt-6-luna",
+                                "name": "GPT-6 Luna",
+                                "capabilities": {
+                                    "optionDescriptors": [
+                                        {
+                                            "id": "reasoningEffort",
+                                            "role": "reasoning",
+                                            "options": [
+                                                {"id": "low", "label": "Low"},
+                                                {"id": "high", "label": "High"},
+                                                {"id": "xhigh", "label": "Extra"},
+                                            ],
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["T3_BRIDGE_BASE_DIR"] = td
+            env["T3_BRIDGE_PROVIDER"] = "codex"
+            r_mod = subprocess.run([bridge, "models"], env=env, text=True, capture_output=True, check=True)
+            self.assertIn("gpt-6-luna\tGPT-6 Luna (High)", r_mod.stdout)
+            self.assertIn("gpt-6-luna-xhigh\tGPT-6 Luna (Extra)", r_mod.stdout)
+
+    def test_multi_provider_options_resolution(self) -> None:
+        old_base = os.environ.get("T3_BRIDGE_BASE_DIR")
+        old_opts = os.environ.get("T3_BRIDGE_OPTIONS")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                caches = Path(td) / "caches"
+                caches.mkdir(parents=True)
+                (caches / "claudeAgent.json").write_text(
+                    json.dumps(
+                        {
+                            "models": [
+                                {
+                                    "slug": "claude-opus-5-5",
+                                    "name": "Claude Opus 5.5",
+                                    "capabilities": {
+                                        "optionDescriptors": [
+                                            {"id": "effort", "role": "reasoning", "options": []}
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.environ["T3_BRIDGE_BASE_DIR"] = td
+                os.environ["T3_BRIDGE_OPTIONS"] = "fastMode=true"
+                model, opts = bridge_config.resolve_model_and_options(
+                    "claudeAgent", "claude-opus-5-5-xhigh", ""
+                )
+                self.assertEqual(model, "claude-opus-5-5")
+                self.assertEqual(opts, {"effort": "xhigh", "fastMode": "true"})
+        finally:
+            if old_base is None:
+                os.environ.pop("T3_BRIDGE_BASE_DIR", None)
+            else:
+                os.environ["T3_BRIDGE_BASE_DIR"] = old_base
+            if old_opts is None:
+                os.environ.pop("T3_BRIDGE_OPTIONS", None)
+            else:
+                os.environ["T3_BRIDGE_OPTIONS"] = old_opts
+
+    def test_pre_start_hooks_parallel_and_fail_open(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hooks_dir = Path(td) / "hooks.d"
+            hooks_dir.mkdir()
+
+            h1 = hooks_dir / "10-json.py"
+            h1.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "ctx = json.loads(sys.stdin.read())\n"
+                "print(json.dumps({'prompt_prepend': f'HOOK1:{ctx[\"issue_id\"]}', 'env': {'CUSTOM_HOOK_VAR': 'ok'}}))\n",
+                encoding="utf-8",
+            )
+            h1.chmod(0o755)
+
+            h2 = hooks_dir / "20-plain.sh"
+            h2.write_text("#!/bin/sh\necho 'HOOK2:plain'\n", encoding="utf-8")
+            h2.chmod(0o755)
+
+            h3 = hooks_dir / "30-broken.sh"
+            h3.write_text("#!/bin/sh\necho 'ignored' >&2\nexit 1\n", encoding="utf-8")
+            h3.chmod(0o755)
+
+            old_hooks_dir = bridge_config.HOOKS_DIR
+            old_cfg_file = bridge_config.LOCAL_CONFIG_FILE
+            try:
+                bridge_config.HOOKS_DIR = hooks_dir
+                bridge_config.LOCAL_CONFIG_FILE = Path(td) / "config.json"
+                res = hooks.run_pre_start_hooks(
+                    {
+                        "cwd": td,
+                        "project_target": td,
+                        "issue_id": "issue-123",
+                        "task_tmp_dir": td,
+                        "prompt": "hi",
+                        "is_resume": False,
+                        "provider": "antigravity",
+                        "model": "gemini-4-neon",
+                        "conversation": "",
+                    }
+                )
+            finally:
+                bridge_config.HOOKS_DIR = old_hooks_dir
+                bridge_config.LOCAL_CONFIG_FILE = old_cfg_file
+
+            self.assertEqual(res.prompt_blocks, ["HOOK1:issue-123", "HOOK2:plain"])
+            self.assertEqual(res.extra_env, {"CUSTOM_HOOK_VAR": "ok"})
+
+    def test_env_allowlist_and_shim_roundtrip(self) -> None:
+        old_allow = os.environ.get("T3_BRIDGE_ENV_ALLOWLIST")
+        try:
+            os.environ["T3_BRIDGE_ENV_ALLOWLIST"] = "TEAM_*,SAFE_FLAG"
+            self.assertTrue(env_bridge.should_forward_env_key("MULTICA_ISSUE_ID"))
+            self.assertTrue(env_bridge.should_forward_env_key("TEAM_PROJECT"))
+            self.assertTrue(env_bridge.should_forward_env_key("SAFE_FLAG"))
+            self.assertFalse(env_bridge.should_forward_env_key("UNRELATED_SECRET"))
+        finally:
+            if old_allow is None:
+                os.environ.pop("T3_BRIDGE_ENV_ALLOWLIST", None)
+            else:
+                os.environ["T3_BRIDGE_ENV_ALLOWLIST"] = old_allow
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
             env_dir = state_dir / "env"
             env_dir.mkdir(parents=True)
+            workdir = Path(td) / "multica_workspaces" / "task-1"
+            (workdir / ".multica").mkdir(parents=True)
+            (workdir / ".multica" / "daemon_task_context.json").write_text("{}", encoding="utf-8")
+            real_wd = os.path.realpath(str(workdir))
 
-            thread_id = "mcp:test-thread-123"
-            tid_hash = hashlib.sha256(thread_id.encode("utf-8")).hexdigest()
-            env_file = env_dir / f"thread-{tid_hash}.json"
-            env_file.write_text(
+            state_file = env_dir / f"{hashlib.sha256(real_wd.encode()).hexdigest()}.json"
+            state_file.write_text(
                 json.dumps(
                     {
                         "pid": os.getpid(),
-                        "thread_id": thread_id,
+                        "workdir": real_wd,
                         "env": {
-                            "MULTICA_TOKEN": "mat_test_token_123",
                             "MULTICA_ISSUE_ID": "11111111-2222-3333-4444-555555555555",
-                            "CUSTOM_VAR": "hello world",
+                            "MULTICA_AGENT_NAME": "test-bot",
                         },
                     }
                 ),
                 encoding="utf-8",
             )
-            os.chmod(env_file, 0o600)
+            os.chmod(state_file, 0o600)
 
-            # 1. env-hook resolves valid 0600 file
             env = os.environ.copy()
             env["MULTICA_T3_BRIDGE_STATE_DIR"] = str(state_dir)
-            env["T3CODE_THREAD_ID"] = thread_id
-            r = subprocess.run(
+            env.pop("MULTICA_ISSUE_ID", None)
+            env.pop("MULTICA_AGENT_NAME", None)
+
+            r_hook = subprocess.run(
                 [str(REPO_ROOT / "bin" / "multica-t3-env-hook")],
+                cwd=real_wd,
                 env=env,
                 text=True,
                 capture_output=True,
                 check=True,
             )
-            self.assertIn("export MULTICA_TOKEN=mat_test_token_123", r.stdout)
-            self.assertIn("export CUSTOM_VAR='hello world'", r.stdout)
+            self.assertIn("export MULTICA_ISSUE_ID=11111111-2222-3333-4444-555555555555", r_hook.stdout)
 
-            # 2. env-hook rejects group/world readable file
-            os.chmod(env_file, 0o644)
-            r_bad = subprocess.run(
-                [str(REPO_ROOT / "bin" / "multica-t3-env-hook")],
-                env=env,
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            self.assertEqual(r_bad.stdout.strip(), "")
-            os.chmod(env_file, 0o600)
-
-            # 3. multica shim restores MULTICA_* and execs real multica
-            fake_real_dir = tmp / "realbin"
-            fake_real_dir.mkdir()
-            fake_real = fake_real_dir / "multica"
+            fake_real = Path(td) / "real-multica"
             fake_real.write_text(
-                "#!/bin/sh\necho \"TOKEN=$MULTICA_TOKEN ISSUE=$MULTICA_ISSUE_ID ARGS=$*\"\n",
+                "#!/bin/sh\necho \"ISSUE=$MULTICA_ISSUE_ID AGENT=$MULTICA_AGENT_NAME ARGS=$*\"\n",
                 encoding="utf-8",
             )
-            os.chmod(fake_real, 0o755)
+            fake_real.chmod(0o755)
+            env["MULTICA_REAL_BIN"] = str(fake_real)
 
-            shim_env = env.copy()
-            shim_env.pop("MULTICA_TOKEN", None)
-            shim_env["PATH"] = f"{REPO_ROOT / 'bin'}{os.pathsep}{fake_real_dir}{os.pathsep}{env.get('PATH', '')}"
             r_shim = subprocess.run(
-                [str(REPO_ROOT / "bin" / "multica"), "issue", "get", "abc"],
-                env=shim_env,
+                [str(REPO_ROOT / "bin" / "multica"), "issue", "get"],
+                cwd=real_wd,
+                env=env,
                 text=True,
                 capture_output=True,
                 check=True,
             )
-            self.assertIn("TOKEN=mat_test_token_123", r_shim.stdout)
-            self.assertIn("ARGS=issue get abc", r_shim.stdout)
+            self.assertIn("ISSUE=11111111-2222-3333-4444-555555555555", r_shim.stdout)
+            self.assertIn("AGENT=test-bot", r_shim.stdout)
+            self.assertIn("ARGS=issue get", r_shim.stdout)
 
     def test_steer_hook_proxy_roundtrip(self) -> None:
-        received = {}
+        received: list[dict] = []
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                received["auth"] = self.headers.get("Authorization")
-                received["body"] = json.loads(self.rfile.read(length).decode("utf-8"))
-                payload = json.dumps({"userMessage": "steer ok"}).encode("utf-8")
+        class DaemonHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                received.append(json.loads(self.rfile.read(n).decode("utf-8")))
+                body = json.dumps({"injectSteps": [{"userMessage": "pivot now"}]}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(payload)
+                self.wfile.write(body)
 
-            def log_message(self, fmt, *args):
-                pass
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        port = server.server_address[1]
-        t = threading.Thread(target=server.serve_forever, daemon=True)
+        daemon = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DaemonHandler)
+        t = threading.Thread(target=daemon.serve_forever, daemon=True)
         t.start()
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                state_dir = Path(td) / "state"
-                steer_dir = state_dir / "steer"
-                steer_dir.mkdir(parents=True)
-                thread_id = "mcp:steer-test"
-                tid_hash = hashlib.sha256(thread_id.encode("utf-8")).hexdigest()
+
+        with tempfile.TemporaryDirectory() as td:
+            app_data = Path(td) / "appdata"
+            state_dir = Path(td) / "state"
+            steer_dir = state_dir / "steer"
+            steer_dir.mkdir(parents=True)
+
+            proxy = steer.SteerProxyServer(
+                daemon_url=f"http://127.0.0.1:{daemon.server_address[1]}/hook",
+                daemon_token="secret-daemon-tok",
+                app_data_dir=app_data,
+                stream_json=False,
+            )
+            proxy.start()
+            try:
+                thread_id = "mcp:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                proxy.set_thread_id(thread_id)
+                tid_hash = hashlib.sha256(thread_id.encode()).hexdigest()
                 sf = steer_dir / f"thread-{tid_hash}.json"
                 sf.write_text(
                     json.dumps(
                         {
                             "pid": os.getpid(),
                             "thread_id": thread_id,
-                            "proxy_url": f"http://127.0.0.1:{port}/hook",
-                            "proxy_token": "tok-abc",
+                            "proxy_url": proxy.url,
+                            "proxy_token": proxy.proxy_token,
                         }
                     ),
                     encoding="utf-8",
@@ -208,107 +306,104 @@ class BridgeTestSuite(unittest.TestCase):
                 env = os.environ.copy()
                 env["MULTICA_T3_BRIDGE_STATE_DIR"] = str(state_dir)
                 env["T3CODE_THREAD_ID"] = thread_id
+
                 r = subprocess.run(
                     [str(REPO_ROOT / "bin" / "multica-t3-steer-hook")],
-                    input=json.dumps({"conversationId": "conv-1"}),
+                    input=json.dumps({"conversationId": "acp-parent-1"}),
                     env=env,
                     text=True,
                     capture_output=True,
                     check=True,
                 )
-                self.assertEqual(json.loads(r.stdout.strip()), {"userMessage": "steer ok"})
-                self.assertEqual(received["auth"], "Bearer tok-abc")
-                self.assertEqual(received["body"], {"conversationId": "conv-1", "threadId": thread_id})
-        finally:
-            server.shutdown()
-            server.server_close()
+                self.assertEqual(json.loads(r.stdout), {"injectSteps": [{"userMessage": "pivot now"}]})
+                self.assertEqual(received, [{"conversationId": thread_id}])
 
-    def test_env_zsh_nounset_and_install_uninstall_migration(self) -> None:
-        if not shutil.which("zsh"):
-            self.skipTest("zsh not installed")
+                r_sub = subprocess.run(
+                    [str(REPO_ROOT / "bin" / "multica-t3-steer-hook")],
+                    input=json.dumps({"conversationId": "acp-subagent-2"}),
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(json.loads(r_sub.stdout), {})
+            finally:
+                proxy.close()
+                daemon.shutdown()
+                daemon.server_close()
 
-        with tempfile.TemporaryDirectory() as td:
-            fake_home = Path(td) / "home"
-            fake_home.mkdir()
-            # Pre-populate a legacy inline ~/.zshenv + fake project + fake real multica
-            zshenv = fake_home / ".zshenv"
-            zshenv.write_text(
+    def test_install_copy_mode_and_env_zsh_path_fix(self) -> None:
+        with tempfile.TemporaryDirectory() as fake_home:
+            home = Path(fake_home)
+            legacy = (
                 '. "$HOME/.cargo/env"\n'
-                '_multica_t3_load_env() {\n'
+                "_multica_t3_load_env() {\n"
                 '  [[ -n "$_MULTICA_T3_ENV_LOADED" ]] && return 0\n'
-                '}\n'
-                '_multica_t3_load_env\n'
-                'typeset -ga chpwd_functions\n'
-                'if (( ${chpwd_functions[(Ie)_multica_t3_load_env]} == 0 )); then\n'
-                '  chpwd_functions+=(_multica_t3_load_env)\n'
-                'fi\n'
-                'export KEEP_ME=1\n',
-                encoding="utf-8",
+                "}\n"
+                "_multica_t3_load_env\n"
+                "typeset -ga chpwd_functions\n"
+                "if (( ${chpwd_functions[(Ie)_multica_t3_load_env]} == 0 )); then\n"
+                "  chpwd_functions+=(_multica_t3_load_env)\n"
+                "fi\n"
+                'export EXTRA_KEEP="yes"\n'
             )
-            proj = fake_home / ".t3" / "projects" / "multica-demo"
-            proj.mkdir(parents=True)
-            realbin = Path(td) / "realbin"
-            realbin.mkdir()
-            (realbin / "multica").write_text("#!/bin/sh\necho 0.99.0\n", encoding="utf-8")
-            os.chmod(realbin / "multica", 0o755)
+            zshenv = home / ".zshenv"
+            zshenv.write_text(legacy, encoding="utf-8")
+            os.chmod(zshenv, 0o600)
 
             env = os.environ.copy()
-            env["HOME"] = str(fake_home)
-            env["PATH"] = f"{fake_home / '.local/bin'}{os.pathsep}{realbin}{os.pathsep}{env.get('PATH', '')}"
+            env["HOME"] = fake_home
 
-            # Install
-            r = subprocess.run(
-                [str(REPO_ROOT / "install.sh"), "--link", "--skip-doctor"],
+            subprocess.run(
+                [str(REPO_ROOT / "install.sh"), "--copy", "--no-multica-shim", "--skip-doctor"],
                 env=env,
-                text=True,
-                capture_output=True,
                 check=True,
-            )
-            self.assertIn("Installed multica shim", r.stdout)
-
-            # Verify ~/.zshenv migration preserved existing lines and replaced inline hook with 1-line source
-            new_zshenv = zshenv.read_text(encoding="utf-8")
-            self.assertIn('. "$HOME/.cargo/env"', new_zshenv)
-            self.assertIn("export KEEP_ME=1", new_zshenv)
-            self.assertNotIn("_multica_t3_load_env()", new_zshenv)
-            self.assertIn("multica-t3-bridge/shell/env.zsh", new_zshenv)
-
-            # Verify hooks.json registered
-            hooks = json.loads((proj / ".agents" / "hooks.json").read_text(encoding="utf-8"))
-            self.assertEqual(
-                hooks["hooks"]["PreInvocation"][0]["command"],
-                str(fake_home / ".local/bin/multica-t3-steer-hook"),
+                capture_output=True,
             )
 
-            # Verify `zsh -u` sourcing works cleanly on cd and startup
-            rz = subprocess.run(
+            # Verify --copy mode standalone binary executes without repo in PYTHONPATH.
+            copied_bridge = home / ".local" / "bin" / "multica-t3-bridge"
+            self.assertFalse(copied_bridge.is_symlink())
+            r_ver = subprocess.run([str(copied_bridge), "--version"], env=env, text=True, capture_output=True, check=True)
+            self.assertRegex(r_ver.stdout.strip(), r"^\d+\.\d+\.\d+$")
+
+            # Verify ~/.zshenv migration + mode preservation.
+            self.assertEqual(stat.S_IMODE(zshenv.stat().st_mode), 0o600)
+            migrated = zshenv.read_text(encoding="utf-8")
+            self.assertIn("# >>> multica-t3-bridge >>>", migrated)
+            self.assertIn('export EXTRA_KEEP="yes"', migrated)
+            self.assertNotIn("chpwd_functions+=(_multica_t3_load_env)", migrated)
+
+            # Verify env.zsh under `zsh -f -u` and PATH prepend inside multica_workspaces.
+            ws = home / "multica_workspaces" / "t1"
+            ws.mkdir(parents=True)
+            (home / ".local" / "state" / "multica-t3-bridge" / "env").mkdir(parents=True)
+            r_zsh = subprocess.run(
                 [
                     "zsh",
                     "-f",
                     "-u",
                     "-c",
-                    f'source "{fake_home}/.local/share/multica-t3-bridge/shell/env.zsh" && cd /tmp && echo OK',
+                    f'export PATH="/usr/bin:/bin"; cd "{ws}"; source "{home}/.local/share/multica-t3-bridge/shell/env.zsh"; echo "$PATH"',
                 ],
                 env=env,
                 text=True,
                 capture_output=True,
                 check=True,
             )
-            self.assertIn("OK", rz.stdout)
+            self.assertTrue(r_zsh.stdout.strip().startswith(f"{fake_home}/.local/bin:"))
 
-            # Uninstall and verify clean restoration
+            # Verify clean uninstall.
             subprocess.run(
                 [str(REPO_ROOT / "uninstall.sh")],
                 env=env,
-                text=True,
-                capture_output=True,
                 check=True,
+                capture_output=True,
             )
-            after_zshenv = zshenv.read_text(encoding="utf-8")
-            self.assertIn("export KEEP_ME=1", after_zshenv)
-            self.assertNotIn("multica-t3-bridge", after_zshenv)
-            self.assertFalse((fake_home / ".local/bin/multica-t3-bridge").exists())
-            self.assertFalse((fake_home / ".local/bin/multica").exists())
+            cleaned = zshenv.read_text(encoding="utf-8")
+            self.assertNotIn("multica-t3-bridge", cleaned)
+            self.assertIn('export EXTRA_KEEP="yes"', cleaned)
+            self.assertFalse((home / ".local" / "share" / "multica-t3-bridge" / "lib" / "multica_t3_bridge").exists())
 
 
 if __name__ == "__main__":

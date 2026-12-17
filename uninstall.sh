@@ -5,7 +5,7 @@ BIN_DIR="${HOME}/.local/bin"
 SHARE_DIR="${HOME}/.local/share/multica-t3-bridge"
 ZSHENV="${HOME}/.zshenv"
 
-echo "[1/3] Removing bridge binaries from ${BIN_DIR}..."
+echo "[1/3] Removing bridge binaries and library..."
 for name in multica-t3-bridge multica-t3-env-hook multica-t3-steer-hook; do
   if [[ -e "${BIN_DIR}/${name}" || -L "${BIN_DIR}/${name}" ]]; then
     rm -f "${BIN_DIR}/${name}"
@@ -21,6 +21,13 @@ if [[ -e "${BIN_DIR}/multica" || -L "${BIN_DIR}/multica" ]]; then
     echo "      Kept ${BIN_DIR}/multica (not a multica-t3-bridge shim)"
   fi
 fi
+
+if [[ -L "${SHARE_DIR}/lib/multica_t3_bridge" ]]; then
+  rm -f "${SHARE_DIR}/lib/multica_t3_bridge"
+elif [[ -d "${SHARE_DIR}/lib/multica_t3_bridge" ]]; then
+  rm -rf "${SHARE_DIR}/lib/multica_t3_bridge"
+fi
+rmdir "${SHARE_DIR}/lib" 2>/dev/null || true
 
 echo "[2/3] Removing shell hook..."
 rm -f "${SHARE_DIR}/shell/env.zsh"
@@ -54,4 +61,4 @@ else:
 PY
 fi
 
-echo "Done. (Preserved optional user config/state under ~/.local/share/multica-t3-bridge/config.json if present.)"
+echo "Done. (Preserved optional user config and hooks under ~/.local/share/multica-t3-bridge/ if present.)"

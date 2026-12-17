@@ -7,6 +7,11 @@ _multica_t3_load_env() {
   local env_dir="${MULTICA_T3_BRIDGE_STATE_DIR:-$HOME/.local/state/multica-t3-bridge}/env"
   [[ -d "$env_dir" ]] || return 0
   if [[ "${PWD:-}" == *"/multica_workspaces/"* || -n "${T3CODE_THREAD_ID:-}" ]]; then
+    # Ensure ~/.local/bin (where the optional `multica` shim lives) precedes Homebrew
+    # even in non-interactive `zsh -c` shells that skip ~/.zshrc.
+    if [[ -d "$HOME/.local/bin" && ":${PATH:-}:" != "$HOME/.local/bin:"* ]]; then
+      export PATH="$HOME/.local/bin:${PATH:-}"
+    fi
     () {
       (( $# > 0 )) || return 0
       local hook_bin="${MULTICA_T3_ENV_HOOK_BIN:-$HOME/.local/bin/multica-t3-env-hook}"

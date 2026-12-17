@@ -4,6 +4,8 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 SHARE_DIR="${HOME}/.local/share/multica-t3-bridge"
+LIB_DIR="${SHARE_DIR}/lib"
+HOOKS_DIR="${SHARE_DIR}/hooks.d"
 SHELL_TARGET="${SHARE_DIR}/shell/env.zsh"
 ZSHENV="${HOME}/.zshenv"
 
@@ -18,7 +20,7 @@ usage() {
 Usage: ./install.sh [options]
 
 Options:
-  --link                 Symlink scripts from this repo into ~/.local/bin (default)
+  --link                 Symlink scripts and library from this repo (default)
   --copy                 Copy standalone files into ~/.local/bin and ~/.local/share
   --no-multica-shim      Do not install the transparent ~/.local/bin/multica shim
   --skip-zshenv          Do not update ~/.zshenv
@@ -43,34 +45,55 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-mkdir -p "$BIN_DIR" "${SHARE_DIR}/shell"
+mkdir -p "$BIN_DIR" "${SHARE_DIR}/shell" "$LIB_DIR" "$HOOKS_DIR"
 
-install_item() {
+install_file() {
   local src="$1"
   local dst="$2"
   local mode="${3:-755}"
   mkdir -p "$(dirname "$dst")"
+  local tmp="${dst}.tmp.$$"
   if [[ "$MODE" == "link" ]]; then
-    # Atomic symlink swap (safe even if an existing bridge process is running).
-    local tmp="${dst}.tmp.$$"
     ln -s "$src" "$tmp"
     mv -f "$tmp" "$dst"
   else
-    local tmp="${dst}.tmp.$$"
     cp "$src" "$tmp"
     chmod "$mode" "$tmp"
     mv -f "$tmp" "$dst"
   fi
 }
 
-echo "[1/4] Installing binaries into ${BIN_DIR} (mode: ${MODE})..."
+install_pkg() {
+  local src="$1"
+  local dst="$2"
+  mkdir -p "$(dirname "$dst")"
+  if [[ "$MODE" == "link" ]]; then
+    if [[ -d "$dst" && ! -L "$dst" ]]; then
+      rm -rf "$dst"
+    fi
+    local tmp="${dst}.tmp.$$"
+    ln -s "$src" "$tmp"
+    mv -f "$tmp" "$dst"
+  else
+    local tmp="${dst}.tmp.$$"
+    rm -rf "$tmp"
+    cp -R "$src" "$tmp"
+    rm -rf "$tmp/__pycache__"
+    rm -rf "$dst"
+    mv -f "$tmp" "$dst"
+  fi
+}
+
+echo "[1/5] Installing Python library into ${LIB_DIR} (mode: ${MODE})..."
+install_pkg "${REPO_DIR}/src/multica_t3_bridge" "${LIB_DIR}/multica_t3_bridge"
+
+echo "[2/5] Installing binaries into ${BIN_DIR} (mode: ${MODE})..."
 for name in multica-t3-bridge multica-t3-env-hook multica-t3-steer-hook; do
   chmod +x "${REPO_DIR}/bin/${name}"
-  install_item "${REPO_DIR}/bin/${name}" "${BIN_DIR}/${name}" 755
+  install_file "${REPO_DIR}/bin/${name}" "${BIN_DIR}/${name}" 755
 done
 
 if [[ "$INSTALL_SHIM" -eq 1 ]]; then
-  # Verify a real multica binary exists elsewhere before installing shim.
   REAL_FOUND="$(python3 - "${REPO_DIR}/bin/multica" "${BIN_DIR}/multica" <<'PY'
 import os, sys
 skip = {os.path.realpath(p) for p in sys.argv[1:] if os.path.exists(p)}
@@ -87,18 +110,18 @@ PY
 )"
   if [[ -n "$REAL_FOUND" ]]; then
     chmod +x "${REPO_DIR}/bin/multica"
-    install_item "${REPO_DIR}/bin/multica" "${BIN_DIR}/multica" 755
+    install_file "${REPO_DIR}/bin/multica" "${BIN_DIR}/multica" 755
     echo "      Installed multica shim (wraps real CLI: ${REAL_FOUND})"
   else
     echo "      Skipped multica shim (real \`multica\` binary not found in PATH; install multica CLI first or set MULTICA_REAL_BIN)"
   fi
 fi
 
-echo "[2/4] Installing shell hook into ${SHELL_TARGET}..."
-install_item "${REPO_DIR}/shell/env.zsh" "${SHELL_TARGET}" 644
+echo "[3/5] Installing shell hook into ${SHELL_TARGET}..."
+install_file "${REPO_DIR}/shell/env.zsh" "${SHELL_TARGET}" 644
 
 if [[ "$SKIP_ZSHENV" -eq 0 ]]; then
-  echo "[3/4] Updating ${ZSHENV} (1-line source block)..."
+  echo "[4/5] Updating ${ZSHENV} (1-line source block)..."
   python3 - "$ZSHENV" <<'PY'
 import datetime, os, re, shutil, sys
 from pathlib import Path
@@ -116,7 +139,6 @@ BLOCK = (
 original = zshenv.read_text(encoding="utf-8") if zshenv.is_file() else ""
 updated = original
 
-# 1. Replace existing managed block if present.
 managed_re = re.compile(
     re.escape(MARKER_START) + r".*?" + re.escape(MARKER_END) + r"\n?",
     re.DOTALL,
@@ -124,7 +146,6 @@ managed_re = re.compile(
 if managed_re.search(updated):
     updated = managed_re.sub(BLOCK, updated, count=1)
 else:
-    # 2. Migrate legacy inline `_multica_t3_load_env()` block if present.
     legacy_re = re.compile(
         r"_multica_t3_load_env\(\)\s*\{.*?"
         r"chpwd_functions\+=\(_multica_t3_load_env\)\s*\nfi\n?",
@@ -155,10 +176,10 @@ else:
     print("      ~/.zshenv already up to date.")
 PY
 else
-  echo "[3/4] Skipped ~/.zshenv update (--skip-zshenv)."
+  echo "[4/5] Skipped ~/.zshenv update (--skip-zshenv)."
 fi
 
-echo "[4/4] Checking T3 project steer hooks (.agents/hooks.json)..."
+echo "[5/5] Checking T3 project steer hooks (.agents/hooks.json)..."
 if [[ ${#PROJECT_DIRS[@]} -eq 0 ]]; then
   for d in "${HOME}/.t3/projects"/multica*; do
     [[ -d "$d" ]] && PROJECT_DIRS+=("$d")

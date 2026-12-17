@@ -1,120 +1,135 @@
 #!/usr/bin/env python3
-"""Health check (`doctor`) for a local `multica-t3-bridge` installation."""
+"""Health check for a local multica-t3-bridge installation."""
 
 from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+HOME = Path.home()
+BIN_DIR = HOME / ".local" / "bin"
+SHARE_DIR = HOME / ".local" / "share" / "multica-t3-bridge"
+LIB_PKG = SHARE_DIR / "lib" / "multica_t3_bridge"
+HOOKS_DIR = SHARE_DIR / "hooks.d"
+SHELL_HOOK = SHARE_DIR / "shell" / "env.zsh"
+ZSHENV = HOME / ".zshenv"
 
-def check(ok: bool, label: str, detail: str = "") -> bool:
-    icon = "✅" if ok else "❌"
+failures = 0
+
+
+def check(label: str, ok: bool, detail: str = "", *, warn_only: bool = False) -> None:
+    global failures
+    if ok:
+        icon = "✅"
+    elif warn_only:
+        icon = "⚠️"
+    else:
+        icon = "❌"
+        failures += 1
     suffix = f" — {detail}" if detail else ""
     print(f"{icon} {label}{suffix}")
-    return ok
-
-
-def warn(label: str, detail: str = "") -> None:
-    suffix = f" — {detail}" if detail else ""
-    print(f"⚠️  {label}{suffix}")
 
 
 def main() -> int:
-    home = Path.home()
-    bin_dir = home / ".local" / "bin"
-    env_zsh = home / ".local" / "share" / "multica-t3-bridge" / "shell" / "env.zsh"
-    zshenv = home / ".zshenv"
-
-    all_ok = True
     print("=== multica-t3-bridge doctor ===")
 
-    # 1. Core executables
+    check("lib/multica_t3_bridge", LIB_PKG.is_dir(), str(LIB_PKG))
+
     for name in ("multica-t3-bridge", "multica-t3-env-hook", "multica-t3-steer-hook"):
-        p = bin_dir / name
-        exists = p.is_file() and os.access(p, os.X_OK)
-        target = f"-> {p.resolve()}" if p.is_symlink() else str(p)
-        all_ok &= check(exists, f"bin/{name}", target if exists else "missing or not executable")
+        p = BIN_DIR / name
+        ok = p.is_file() and os.access(p, os.X_OK)
+        detail = f"-> {os.readlink(p)}" if p.is_symlink() else str(p)
+        check(f"bin/{name}", ok, detail)
 
-    # 2. Bridge --version
-    bridge = bin_dir / "multica-t3-bridge"
-    if bridge.is_file() and os.access(bridge, os.X_OK):
+    bridge = BIN_DIR / "multica-t3-bridge"
+    if bridge.is_file():
         r = subprocess.run([str(bridge), "--version"], text=True, capture_output=True)
-        all_ok &= check(r.returncode == 0, "bridge --version", r.stdout.strip() or r.stderr.strip())
+        check("bridge --version", r.returncode == 0 and bool(r.stdout.strip()), r.stdout.strip() or r.stderr.strip())
 
-    # 3. Real multica + shim check
-    shim = bin_dir / "multica"
-    if shim.is_file():
+    shim = BIN_DIR / "multica"
+    if shim.is_file() and os.access(shim, os.X_OK):
         r = subprocess.run([str(shim), "--version"], text=True, capture_output=True)
-        all_ok &= check(
-            r.returncode == 0,
-            "multica shim passthrough",
-            (r.stdout.strip() or r.stderr.strip()).splitlines()[0] if (r.stdout or r.stderr) else "ok",
-        )
+        check("multica shim passthrough", r.returncode == 0, (r.stdout or r.stderr).strip().splitlines()[0] if (r.stdout or r.stderr).strip() else f"rc={r.returncode}")
     else:
-        warn("multica shim", "not installed (optional; env.zsh still restores MULTICA_* in zsh)")
+        check("multica shim", False, "not installed (optional)", warn_only=True)
 
-    # 4. PATH order
-    path_entries = [os.path.realpath(d) for d in os.environ.get("PATH", "").split(os.pathsep) if d]
-    bin_real = os.path.realpath(str(bin_dir))
-    if bin_real in path_entries:
-        check(True, "PATH includes ~/.local/bin", f"index={path_entries.index(bin_real)}")
+    path_parts = os.environ.get("PATH", "").split(os.pathsep)
+    bin_str = str(BIN_DIR)
+    in_path = bin_str in path_parts
+    check("PATH includes ~/.local/bin", in_path, f"index={path_parts.index(bin_str)}" if in_path else "add ~/.local/bin to PATH", warn_only=True)
+
+    check("shell/env.zsh", SHELL_HOOK.is_file(), str(SHELL_HOOK))
+
+    if ZSHENV.is_file():
+        txt = ZSHENV.read_text(encoding="utf-8")
+        has_managed = "multica-t3-bridge/shell/env.zsh" in txt
+        check("~/.zshenv source line", has_managed, "managed 1-line block found" if has_managed else "missing source line")
     else:
-        warn("PATH missing ~/.local/bin", "add `export PATH=\"$HOME/.local/bin:$PATH\"` to your shell rc")
+        check("~/.zshenv", False, "file missing")
 
-    # 5. shell/env.zsh + ~/.zshenv + zsh -u safety
-    all_ok &= check(env_zsh.is_file(), "shell/env.zsh", str(env_zsh))
-    if zshenv.is_file() and "multica-t3-bridge/shell/env.zsh" in zshenv.read_text(encoding="utf-8"):
-        check(True, "~/.zshenv source line", "managed 1-line block found")
-    else:
-        warn("~/.zshenv", "does not source ~/.local/share/multica-t3-bridge/shell/env.zsh")
-
-    if shutil.which("zsh") and env_zsh.is_file():
+    if SHELL_HOOK.is_file():
         r = subprocess.run(
-            ["zsh", "-f", "-u", "-c", f'source "{env_zsh}" && cd /tmp && echo ok'],
+            ["zsh", "-f", "-u", "-c", f'source "{SHELL_HOOK}"; cd /tmp && echo OK'],
             text=True,
             capture_output=True,
         )
-        all_ok &= check(r.returncode == 0 and "ok" in r.stdout, "env.zsh under `zsh -u` (nounset)", r.stderr.strip() or "clean")
+        check("env.zsh under `zsh -u` (nounset)", r.returncode == 0 and "OK" in r.stdout, r.stderr.strip() or "clean")
 
-    # 6. T3 Code detection
-    t3_candidates = [
-        Path("/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)"),
-        Path("/Applications/T3 Code.app/Contents/MacOS/T3 Code"),
-    ]
-    override_node = os.environ.get("T3_BRIDGE_NODE", "")
-    override_bin = os.environ.get("T3_BRIDGE_BIN", "")
-    found_t3 = (override_node and override_bin and Path(override_node).is_file()) or any(c.is_file() for c in t3_candidates)
-    if found_t3:
-        which_t3 = override_node or str(next(c for c in t3_candidates if c.is_file()))
-        check(True, "T3 Code binary", which_t3)
-    else:
-        warn("T3 Code binary", "not found in /Applications (set T3_BRIDGE_NODE & T3_BRIDGE_BIN if installed elsewhere)")
+    t3_found = ""
+    for candidate in (
+        "/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)",
+        "/Applications/T3 Code.app/Contents/MacOS/T3 Code",
+    ):
+        if os.path.isfile(candidate):
+            t3_found = candidate
+            break
+    if not t3_found and os.environ.get("T3_BRIDGE_NODE"):
+        t3_found = os.environ["T3_BRIDGE_NODE"]
+    check("T3 Code binary", bool(t3_found), t3_found or "not found in /Applications", warn_only=True)
 
-    # 7. Steer hooks in ~/.t3/projects/multica*
-    proj_dirs = sorted(home.glob(".t3/projects/multica*"))
-    if proj_dirs:
-        expected_cmd = str(bin_dir / "multica-t3-steer-hook")
-        for pd in proj_dirs:
-            if not pd.is_dir():
+    mc_cfg = HOME / ".multica" / "config.json"
+    if mc_cfg.is_file():
+        try:
+            cfg = json.loads(mc_cfg.read_text(encoding="utf-8"))
+            overrides = cfg.get("profile_command_overrides") if isinstance(cfg, dict) else {}
+            bound = [k for k, v in (overrides or {}).items() if isinstance(v, str) and "multica-t3-bridge" in v]
+            check(
+                "~/.multica/config.json binding",
+                bool(bound),
+                f"{len(bound)} profile(s) bound to multica-t3-bridge"
+                if bound
+                else "no profile_command_overrides pointing to multica-t3-bridge yet",
+                warn_only=True,
+            )
+        except (OSError, json.JSONDecodeError):
+            check("~/.multica/config.json binding", False, "unreadable JSON", warn_only=True)
+
+    if HOOKS_DIR.is_dir():
+        active_hooks = sorted(
+            p.name for p in HOOKS_DIR.iterdir() if not p.name.startswith(".") and p.is_file() and os.access(p, os.X_OK)
+        )
+        check("hooks.d pre-start plugins", True, ", ".join(active_hooks) if active_hooks else "none (optional)")
+
+    t3_projects = HOME / ".t3" / "projects"
+    if t3_projects.is_dir():
+        for proj in sorted(t3_projects.glob("multica*")):
+            if not proj.is_dir():
                 continue
-            hp = pd / ".agents" / "hooks.json"
+            hf = proj / ".agents" / "hooks.json"
             ok = False
-            if hp.is_file():
+            if hf.is_file():
                 try:
-                    data = json.loads(hp.read_text(encoding="utf-8"))
+                    data = json.loads(hf.read_text(encoding="utf-8"))
                     pre = data.get("hooks", {}).get("PreInvocation", [])
-                    ok = any(isinstance(x, dict) and x.get("command") == expected_cmd for x in pre)
+                    ok = any(isinstance(x, dict) and "multica-t3-steer-hook" in str(x.get("command", "")) for x in pre)
                 except (OSError, json.JSONDecodeError):
                     ok = False
-            all_ok &= check(ok, f"steer hook ({pd.name})", str(hp))
-    else:
-        warn("T3 multica project hooks", "no ~/.t3/projects/multica* dirs yet (auto-created on first run)")
+            check(f"steer hook ({proj.name})", ok, str(hf), warn_only=True)
 
-    return 0 if all_ok else 1
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

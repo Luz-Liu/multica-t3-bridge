@@ -19,6 +19,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from multica_t3_bridge import cli as bridge_cli  # noqa: E402
 from multica_t3_bridge import config as bridge_config  # noqa: E402
 from multica_t3_bridge import env_bridge, hooks, steer, t3_client  # noqa: E402
 
@@ -139,7 +140,7 @@ class BridgeTestSuite(unittest.TestCase):
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
                 "ctx = json.loads(sys.stdin.read())\n"
-                "print(json.dumps({'prompt_prepend': f'HOOK1:{ctx[\"issue_id\"]}', 'env': {'CUSTOM_HOOK_VAR': 'ok'}}))\n",
+                "print(json.dumps({'prompt_prepend': f'HOOK1:{ctx[\"issue_id\"]}', 'prompt_replace': 'CLEANED_PROMPT', 'env': {'CUSTOM_HOOK_VAR': 'ok'}}))\n",
                 encoding="utf-8",
             )
             h1.chmod(0o755)
@@ -175,7 +176,42 @@ class BridgeTestSuite(unittest.TestCase):
                 bridge_config.LOCAL_CONFIG_FILE = old_cfg_file
 
             self.assertEqual(res.prompt_blocks, ["HOOK1:issue-123", "HOOK2:plain"])
+            self.assertEqual(res.prompt_replace, "CLEANED_PROMPT")
             self.assertEqual(res.extra_env, {"CUSTOM_HOOK_VAR": "ok"})
+
+    def test_compact_resumed_prompt(self) -> None:
+        raw = (
+            "You are running as a local coding agent for a Multica workspace.\n\n"
+            "Your assigned issue ID is: 01a281b0-86ed-78ce-9095-2c5ecf4c62e2\n\n"
+            "[NEW COMMENT] A user just left a new comment. Focus on THIS comment:\n\n"
+            "> Please run the unit tests and report back.\n\n"
+            "The issue is unchanged since your last run — the server compared title and description.\n\n"
+            "You're resuming the prior session, and the triggering comment is already included above. "
+            "No other new comments on this issue since your last run — this turn's issue-wide delta is empty.\n\n"
+            "Post your reply as a comment — always use the trigger comment ID below.\n\n"
+            "Write the body file first (rules: ## Comment Formatting above):\n\n"
+            "    multica issue comment add 01a281b0-86ed-78ce-9095-2c5ecf4c62e2 --parent 01a28322-a4c4-7e94-b934-94ffb90838c2 --content-file ./reply.md --output table && rm ./reply.md\n\n"
+            "Keep the `&&`...\n\n"
+            "## On Behalf Of\n\n"
+            "You are acting on behalf of **Alice** (alice@example.com). Apply any person-specific rules.\n"
+        )
+        old = os.environ.get("T3_BRIDGE_COMPACT_RESUME")
+        try:
+            os.environ.pop("T3_BRIDGE_COMPACT_RESUME", None)
+            compact = bridge_cli.compact_resumed_prompt(raw)
+            self.assertIn("Please run the unit tests and report back.", compact)
+            self.assertIn("--parent 01a28322-a4c4-7e94-b934-94ffb90838c2", compact)
+            self.assertIn("Alice", compact)
+            self.assertNotIn("Comment Formatting", compact)
+            self.assertLess(len(compact), len(raw) * 0.5)
+
+            os.environ["T3_BRIDGE_COMPACT_RESUME"] = "0"
+            self.assertEqual(bridge_cli.compact_resumed_prompt(raw), raw)
+        finally:
+            if old is None:
+                os.environ.pop("T3_BRIDGE_COMPACT_RESUME", None)
+            else:
+                os.environ["T3_BRIDGE_COMPACT_RESUME"] = old
 
     def test_env_allowlist_and_shim_roundtrip(self) -> None:
         old_allow = os.environ.get("T3_BRIDGE_ENV_ALLOWLIST")

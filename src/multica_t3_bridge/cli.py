@@ -18,6 +18,52 @@ from typing import Optional
 from . import BRIDGE_VERSION, config, env_bridge, hooks, steer, t3_client
 
 ISSUE_KEY_RE = re.compile(r"^([A-Za-z]+-\d+)(?:-[0-9a-fA-F]{6,})?$")
+NEW_COMMENT_BLOCK_RE = re.compile(
+    r"\[NEW COMMENT\][^\n]*\n+(.*?)(?=\n+The issue is unchanged since your last run|\n+You're resuming the prior session|\n+Post your reply as a comment|\Z)",
+    re.DOTALL,
+)
+COMMENT_ADD_CMD_RE = re.compile(
+    r"^\s*(multica issue comment add [^\n]+)$", re.MULTILINE
+)
+ON_BEHALF_OF_RE = re.compile(
+    r"## On Behalf Of\s*\n+([^\n]+)", re.MULTILINE
+)
+
+
+def compact_resume_enabled() -> bool:
+    raw = os.environ.get("T3_BRIDGE_COMPACT_RESUME", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def compact_resumed_prompt(prompt: str) -> str:
+    """Trim repeated stateless-CLI boilerplate from Multica resumed prompts.
+
+    Only activates when Multica explicitly indicates an unchanged-issue resume with
+    empty issue-wide delta. Preserves the full `[NEW COMMENT]` body, the exact
+    `multica issue comment add ... --parent <id>` command, and requester identity.
+    """
+    if not prompt or not compact_resume_enabled():
+        return prompt
+    if "The issue is unchanged since your last run" not in prompt:
+        return prompt
+    if "this turn's issue-wide delta is empty" not in prompt:
+        return prompt
+
+    m_comment = NEW_COMMENT_BLOCK_RE.search(prompt)
+    if not m_comment:
+        return prompt
+    comment_body = m_comment.group(1).strip()
+    if not comment_body:
+        return prompt
+
+    parts = ["[NEW COMMENT]", comment_body]
+    m_cmd = COMMENT_ADD_CMD_RE.search(prompt)
+    if m_cmd:
+        parts.append(f"[Reply Command]: `{m_cmd.group(1).strip()}`")
+    m_behalf = ON_BEHALF_OF_RE.search(prompt)
+    if m_behalf:
+        parts.append(f"[On Behalf Of]: {m_behalf.group(1).strip()}")
+    return "\n\n".join(parts)
 
 _active_state_files: list[Path] = []
 _active_temp_dirs: list[Path] = []
@@ -355,8 +401,13 @@ def main(argv: list[str]) -> int:
 
         hooks_ready = steer.ensure_t3_steer_hook(project_target, cwd)
 
+        body_prompt = (
+            hook_res.prompt_replace
+            if hook_res.prompt_replace is not None
+            else (compact_resumed_prompt(prompt) if conversation else prompt)
+        )
         effective_prompt = build_effective_prompt(
-            prompt,
+            body_prompt,
             task_workdir=cwd,
             project_target=project_target,
             is_resume=bool(conversation),

@@ -33,6 +33,7 @@ import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 from . import config
 
@@ -42,6 +43,7 @@ DEFAULT_HOOK_TIMEOUT_SECONDS = 12.0
 @dataclass
 class HookResult:
     prompt_blocks: list[str] = field(default_factory=list)
+    prompt_replace: Optional[str] = None
     extra_env: dict[str, str] = field(default_factory=dict)
 
 
@@ -91,7 +93,7 @@ def _run_single_hook(
     cwd: str,
     task_tmp_dir: str,
     timeout: float,
-) -> tuple[str, dict[str, str]]:
+) -> tuple[str, Optional[str], dict[str, str]]:
     env = os.environ.copy()
     if task_tmp_dir:
         env["TMPDIR"] = task_tmp_dir
@@ -106,20 +108,26 @@ def _run_single_hook(
             timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
-        return "", {}
+        return "", None, {}
 
     if proc.returncode != 0:
-        return "", {}
+        return "", None, {}
 
     raw = proc.stdout.strip()
     if not raw:
-        return "", {}
+        return "", None, {}
 
     if raw.startswith("{"):
         try:
             obj = json.loads(raw)
             if isinstance(obj, dict):
                 snippet = str(obj.get("prompt_prepend") or "").strip()
+                replace_raw = obj.get("prompt_replace")
+                prompt_replace = (
+                    replace_raw.strip()
+                    if isinstance(replace_raw, str) and replace_raw.strip()
+                    else None
+                )
                 extra_env: dict[str, str] = {}
                 raw_env = obj.get("env")
                 if isinstance(raw_env, dict):
@@ -128,11 +136,11 @@ def _run_single_hook(
                         vs = "" if v is None else str(v)
                         if ks and vs != "":
                             extra_env[ks] = vs
-                return snippet, extra_env
+                return snippet, prompt_replace, extra_env
         except json.JSONDecodeError:
             pass
 
-    return raw, {}
+    return raw, None, {}
 
 
 def run_pre_start_hooks(context: dict) -> HookResult:
@@ -170,11 +178,13 @@ def run_pre_start_hooks(context: dict) -> HookResult:
         ]
         for fut in futures:
             try:
-                snippet, extra_env = fut.result()
+                snippet, prompt_replace, extra_env = fut.result()
             except Exception:
                 continue
             if snippet:
                 result.prompt_blocks.append(snippet)
+            if prompt_replace is not None:
+                result.prompt_replace = prompt_replace
             if extra_env:
                 result.extra_env.update(extra_env)
     return result

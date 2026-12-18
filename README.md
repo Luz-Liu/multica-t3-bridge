@@ -88,6 +88,7 @@ python3 tests/doctor.py
 | `T3_BRIDGE_EFFORT` / `T3_BRIDGE_THOUGHT_LEVEL` | `high`（Antigravity） | 自动映射为各 Provider 的推理强度参数（`thought_level` / `effort` / `reasoningEffort`） |
 | `T3_BRIDGE_OPTIONS` | 空 | 透传任意 `--option`，支持 `k1=v1,k2=v2` 或 JSON `{"fastMode":"true"}` |
 | `T3_BRIDGE_STEER` | `1` | 设为 `0` 可关闭 mid-turn steering 代理与 hook 注入 |
+| `T3_BRIDGE_COMPACT_RESUME` | `1` | 续跑无变更 Issue 时自动精简 Multica 重复 CLI 套话（仅保留新增评论与 `--parent` 命令）；设为 `0` 关闭 |
 | `T3_BRIDGE_ENV_ALLOWLIST` | 空（默认转发 `MULTICA_*` + 排除系统变量） | 严格白名单模式，逗号分隔键名或前缀通配（如 `TEAM_*,CUSTOM_KEY`） |
 | `T3_BRIDGE_HOOKS` / `T3_BRIDGE_HOOK_TIMEOUT` | `hooks.d/*` / `12` 秒 | 额外前置插件路径（`:` 分隔）与单插件超时 |
 | `T3_BRIDGE_POLL_INTERVAL` | `Stop` 推送 + 30s 兜底（其他 Provider `2s→3s→5s`） | 显式覆盖轮询间隔（秒） |
@@ -100,7 +101,7 @@ python3 tests/doctor.py
 
 把任何可执行脚本放进 `~/.local/share/multica-t3-bridge/hooks.d/`（如 `10-my-context.py`）并 `chmod +x`：
 - Bridge 启动线程前会**并发**执行所有钩子，通过 `stdin` 传入任务上下文 JSON（`cwd`、`project_target`、`issue_id`、`task_tmp_dir`、`prompt`、`is_resume`、`provider`、`model`）。
-- 钩子只需往 `stdout` 输出纯文本（直接拼入 prompt 头部），或输出 JSON `{"prompt_prepend": "...", "env": {"KEY": "VAL"}}`（同时注入 prompt 与任务环境变量）。
+- 钩子只需往 `stdout` 输出纯文本（直接拼入 prompt 头部），或输出 JSON `{"prompt_prepend": "...", "prompt_replace": "...", "env": {"KEY": "VAL"}}`（`prompt_replace` 可在续跑时剥离已处理的冗余载荷）。
 - 任一钩子报错或超时都会自动跳过（fail-open），绝不阻塞主任务。
 
 参考模板：[examples/hooks/10-context-example.py](examples/hooks/10-context-example.py)。

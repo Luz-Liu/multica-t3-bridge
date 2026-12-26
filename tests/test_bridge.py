@@ -206,6 +206,24 @@ class BridgeTestSuite(unittest.TestCase):
                     "> <!-- t3-model: antigravity/gemini-4-carbon effort=medium -->\n"
                 )
                 self.assertEqual(res_last, ("antigravity", "gemini-4-carbon", {"thought_level": "medium"}))
+
+                # Multica initial prompt embeds issue JSON with Go-escaped \u003c / \u003e
+                multica_initial_prompt = (
+                    "You are running as a local coding agent for a Multica workspace.\n\n"
+                    "```json\n"
+                    '{"id":"01a2b3d7","identifier":"BD-4061","description":"\\u003c!-- t3-model: codex/gpt-6.3-astra effort=high --\\u003e\\n请排查这个 bug"}\n'
+                    "```\n"
+                )
+                res_json = bridge_config.parse_prompt_model_override(multica_initial_prompt)
+                self.assertEqual(res_json, ("codex", "gpt-6.3-astra", {"reasoningEffort": "high"}))
+
+                # Fenced non-JSON code block example inside description must NOT trigger override
+                multica_doc_example_prompt = (
+                    "```json\n"
+                    '{"id":"01a2b3d7","description":"示例：\\n```markdown\\n\\u003c!-- t3-model: codex/gpt-6.3-astra effort=high --\\u003e\\n```"}\n'
+                    "```\n"
+                )
+                self.assertIsNone(bridge_config.parse_prompt_model_override(multica_doc_example_prompt))
         finally:
             if old_base is None:
                 os.environ.pop("T3_BRIDGE_BASE_DIR", None)

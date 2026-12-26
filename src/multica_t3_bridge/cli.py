@@ -310,9 +310,13 @@ def main(argv: list[str]) -> int:
         provider, parsed["model"], parsed["effort"]
     )
     conversation = env_bridge.resolve_conversation_to_thread_id(parsed["conversation"])
-    prompt_override_source = (
-        compact_resumed_prompt(prompt) if conversation else prompt
-    )
+    if conversation:
+        m_new_comment = NEW_COMMENT_BLOCK_RE.search(prompt)
+        prompt_override_source = (
+            m_new_comment.group(1) if m_new_comment else compact_resumed_prompt(prompt)
+        )
+    else:
+        prompt_override_source = prompt
     prompt_model_override = config.parse_prompt_model_override(
         prompt_override_source, default_provider=provider
     )

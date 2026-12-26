@@ -58,7 +58,16 @@ FALLBACK_ANTIGRAVITY_MODELS: list[tuple[str, str]] = [
     ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
 ]
 
-KNOWN_EFFORT_SUFFIXES = ("-xhigh", "-high", "-medium", "-low", "-max", "-ultrathink")
+KNOWN_EFFORT_SUFFIXES = (
+    "-xhigh",
+    "-high",
+    "-medium",
+    "-low",
+    "-max",
+    "-ultra",
+    "-ultrathink",
+    "-persistent",
+)
 
 # Standalone HTML comment directive in issue description or blockquoted comment:
 #   <!-- t3-model: codex/gpt-6.3-astra effort=xhigh -->
@@ -68,7 +77,66 @@ PROMPT_MODEL_DIRECTIVE_RE = re.compile(
     re.MULTILINE,
 )
 
+FENCED_CODE_BLOCK_RE = re.compile(
+    r"^([ \t]*)(`{3,}|~{3,})([^\n]*)\n(.*?)^\1\2[ \t]*$",
+    re.MULTILINE | re.DOTALL,
+)
+
 INFER_PROVIDER_ORDER = ("codex", "antigravity", "claudeAgent")
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    return FENCED_CODE_BLOCK_RE.sub("", text.replace("\r\n", "\n"))
+
+
+def _extract_json_directive_texts(obj: object) -> list[str]:
+    """Extract unescaped markdown fields from Multica JSON issue/comment payloads."""
+    texts: list[str] = []
+    if isinstance(obj, dict):
+        desc = obj.get("description")
+        if isinstance(desc, str) and desc.strip():
+            texts.append(_strip_fenced_code_blocks(desc))
+        comments = obj.get("comments")
+        if isinstance(comments, list):
+            texts.extend(_extract_json_directive_texts(comments))
+        for field in ("content", "body"):
+            val = obj.get(field)
+            if isinstance(val, str) and val.strip():
+                texts.append(_strip_fenced_code_blocks(val))
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, dict):
+                texts.extend(_extract_json_directive_texts(item))
+    return texts
+
+
+def _extract_directive_search_segments(prompt: str) -> list[str]:
+    """Collect searchable text segments in document order.
+
+    Multica embeds initial issue records in fenced ```json blocks where Go's
+    JSON encoder escapes `<`/`>` as `\\u003c`/`\\u003e`. Decode those JSON
+    fields while skipping non-JSON code fences so documentation examples do
+    not falsely trigger overrides.
+    """
+    normalized = prompt.replace("\r\n", "\n")
+    segments: list[str] = []
+    pos = 0
+    for m in FENCED_CODE_BLOCK_RE.finditer(normalized):
+        if m.start() > pos:
+            segments.append(normalized[pos : m.start()])
+        info = (m.group(3) or "").strip().lower()
+        body = (m.group(4) or "").strip()
+        if (not info or info.startswith("json")) and body and body[0] in "{[":
+            try:
+                parsed_json = json.loads(body)
+            except json.JSONDecodeError:
+                parsed_json = None
+            if parsed_json is not None:
+                segments.extend(_extract_json_directive_texts(parsed_json))
+        pos = m.end()
+    if pos < len(normalized):
+        segments.append(normalized[pos:])
+    return segments
 
 
 def _infer_provider_for_model(raw_model: str) -> str:
@@ -103,7 +171,9 @@ def parse_prompt_model_override(
     """
     if not prompt:
         return None
-    matches = list(PROMPT_MODEL_DIRECTIVE_RE.finditer(prompt))
+    matches: list[re.Match[str]] = []
+    for seg in _extract_directive_search_segments(prompt):
+        matches.extend(PROMPT_MODEL_DIRECTIVE_RE.finditer(seg))
     if not matches:
         return None
     spec = matches[-1].group(1).strip()

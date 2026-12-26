@@ -156,6 +156,62 @@ class BridgeTestSuite(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_prompt_model_override_directive(self) -> None:
+        old_base = os.environ.get("T3_BRIDGE_BASE_DIR")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                caches = Path(td) / "caches"
+                caches.mkdir(parents=True)
+                (caches / "codex.json").write_text(
+                    json.dumps(
+                        {
+                            "models": [
+                                {
+                                    "slug": "gpt-6.3-astra",
+                                    "name": "GPT-6.3 Astra",
+                                    "capabilities": {
+                                        "optionDescriptors": [
+                                            {"id": "reasoningEffort", "role": "reasoning", "options": []}
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.environ["T3_BRIDGE_BASE_DIR"] = td
+
+                # Explicit provider + effort
+                res = bridge_config.parse_prompt_model_override(
+                    "<!-- t3-model: codex/gpt-6.3-astra effort=xhigh -->\n请排查这个 bug"
+                )
+                self.assertEqual(res, ("codex", "gpt-6.3-astra", {"reasoningEffort": "xhigh"}))
+
+                # Blockquoted comment form (Multica [NEW COMMENT]) + suffix shorthand + auto provider inference
+                res2 = bridge_config.parse_prompt_model_override(
+                    "[NEW COMMENT]\n> <!-- t3-model: gpt-6.3-astra-high -->\n> 用高配复核一下"
+                )
+                self.assertEqual(res2, ("codex", "gpt-6.3-astra", {"reasoningEffort": "high"}))
+
+                # Inline backtick mention inside docs must NOT trigger override
+                res_inline = bridge_config.parse_prompt_model_override(
+                    "Use `<!-- t3-model: codex/gpt-6.3-astra effort=xhigh -->` when needed."
+                )
+                self.assertIsNone(res_inline)
+
+                # Last directive wins when multiple standalone directives exist
+                res_last = bridge_config.parse_prompt_model_override(
+                    "<!-- t3-model: codex/gpt-6.3-astra effort=high -->\n"
+                    "> <!-- t3-model: antigravity/gemini-4-carbon effort=medium -->\n"
+                )
+                self.assertEqual(res_last, ("antigravity", "gemini-4-carbon", {"thought_level": "medium"}))
+        finally:
+            if old_base is None:
+                os.environ.pop("T3_BRIDGE_BASE_DIR", None)
+            else:
+                os.environ["T3_BRIDGE_BASE_DIR"] = old_base
+
     def test_pre_start_hooks_parallel_and_fail_open(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             hooks_dir = Path(td) / "hooks.d"

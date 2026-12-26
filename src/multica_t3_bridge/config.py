@@ -198,11 +198,16 @@ def resolve_model_and_options(
     raw_model: str,
     raw_effort: str,
 ) -> tuple[str, dict[str, str]]:
-    """Resolve final `(model_slug, options_dict)` for any T3 provider."""
+    """Resolve final `(model_slug, options_dict)` for any T3 provider.
+
+    When neither the Multica agent (`raw_model`) nor `T3_BRIDGE_MODEL` specifies
+    a model, returns `("", {})` so `t3 thread start` omits `--provider`/`--model`
+    and inherits the target T3 Code project's default provider/model/options.
+    """
     default_model = os.environ.get("T3_BRIDGE_MODEL", "").strip()
-    if not default_model:
-        default_model = "gemini-4-neon" if provider == "antigravity" else ""
     model = (raw_model or default_model).strip()
+    if not model:
+        return "", {}
 
     default_effort = (
         os.environ.get("T3_BRIDGE_EFFORT", "").strip()

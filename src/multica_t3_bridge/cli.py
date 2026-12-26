@@ -309,7 +309,10 @@ def main(argv: list[str]) -> int:
     model, options = config.resolve_model_and_options(
         provider, parsed["model"], parsed["effort"]
     )
-    model_display = f"{provider}/{model}" if provider != "antigravity" else model
+    if not model:
+        model_display = "t3-project-default"
+    else:
+        model_display = f"{provider}/{model}" if provider != "antigravity" else model
     timeout = t3_client.parse_go_duration(parsed["print_timeout"])
     log_file = parsed["log_file"].strip()
     conversation = env_bridge.resolve_conversation_to_thread_id(parsed["conversation"])

@@ -52,6 +52,26 @@ class BridgeTestSuite(unittest.TestCase):
         r_ver = subprocess.run([bridge, "--version"], text=True, capture_output=True, check=True)
         self.assertRegex(r_ver.stdout.strip(), r"^\d+\.\d+\.\d+$")
 
+        # Non-run probe subcommands (e.g. Multica 10-min `usage` probe) and empty prompts
+        # must exit non-zero immediately without spawning a T3 thread.
+        r_usage = subprocess.run(
+            [bridge, "usage", "--json"],
+            input="",
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(r_usage.returncode, 1)
+        self.assertIn("unsupported subcommand", r_usage.stderr)
+
+        r_empty = subprocess.run(
+            [bridge, "--output-format", "stream-json"],
+            input="   \n",
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(r_empty.returncode, 2)
+        self.assertIn("empty prompt", r_empty.stderr)
+
         with tempfile.TemporaryDirectory() as td:
             caches = Path(td) / "caches"
             caches.mkdir(parents=True)

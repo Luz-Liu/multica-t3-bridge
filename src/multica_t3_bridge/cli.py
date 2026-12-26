@@ -295,6 +295,15 @@ def main(argv: list[str]) -> int:
         )
         return 0
 
+    # Reject non-run CLI subcommands (e.g. Multica daemon's 10-min `usage` rate-limit probe)
+    # before touching T3 Code, so probes never spawn junk T3 threads or burn model quota.
+    if len(argv) >= 1 and argv[0] and not argv[0].startswith("-"):
+        print(
+            f"multica-t3-bridge: unsupported subcommand {argv[0]!r}",
+            file=sys.stderr,
+        )
+        return 1
+
     parsed = parse_cli_args(argv)
     prompt = parsed["prompt"]
     if prompt is None:
@@ -303,6 +312,10 @@ def main(argv: list[str]) -> int:
         else:
             print("multica-t3-bridge: missing -p/--print prompt", file=sys.stderr)
             return 2
+
+    if not prompt.strip():
+        print("multica-t3-bridge: empty prompt; refusing to start T3 thread", file=sys.stderr)
+        return 2
 
     stream_json = parsed["output_format"] == "stream-json"
     provider = (os.environ.get("T3_BRIDGE_PROVIDER") or "antigravity").strip()

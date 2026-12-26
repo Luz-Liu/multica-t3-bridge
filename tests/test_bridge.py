@@ -130,6 +130,32 @@ class BridgeTestSuite(unittest.TestCase):
             else:
                 os.environ["T3_BRIDGE_OPTIONS"] = old_opts
 
+    def test_empty_model_defers_to_t3_project_default(self) -> None:
+        saved = {
+            k: os.environ.get(k)
+            for k in ("T3_BRIDGE_MODEL", "T3_BRIDGE_EFFORT", "T3_BRIDGE_THOUGHT_LEVEL", "T3_BRIDGE_OPTIONS")
+        }
+        try:
+            for k in saved:
+                os.environ.pop(k, None)
+            # 未指定模型时应返回空，让 `t3 thread start` 继承 T3 Project 默认配置
+            self.assertEqual(
+                bridge_config.resolve_model_and_options("antigravity", "", ""),
+                ("", {}),
+            )
+            # 显式传入模型时仍按原规则解析 model 与 effort
+            model, opts = bridge_config.resolve_model_and_options(
+                "antigravity", "gemini-4-neon-xhigh", ""
+            )
+            self.assertEqual(model, "gemini-4-neon")
+            self.assertEqual(opts, {"thought_level": "xhigh"})
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
     def test_pre_start_hooks_parallel_and_fail_open(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             hooks_dir = Path(td) / "hooks.d"

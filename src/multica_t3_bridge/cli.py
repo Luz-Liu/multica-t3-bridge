@@ -309,13 +309,22 @@ def main(argv: list[str]) -> int:
     model, options = config.resolve_model_and_options(
         provider, parsed["model"], parsed["effort"]
     )
+    conversation = env_bridge.resolve_conversation_to_thread_id(parsed["conversation"])
+    prompt_override_source = (
+        compact_resumed_prompt(prompt) if conversation else prompt
+    )
+    prompt_model_override = config.parse_prompt_model_override(
+        prompt_override_source, default_provider=provider
+    )
+    if prompt_model_override is not None:
+        provider, model, options = prompt_model_override
+
     if not model:
         model_display = "t3-project-default"
     else:
         model_display = f"{provider}/{model}" if provider != "antigravity" else model
     timeout = t3_client.parse_go_duration(parsed["print_timeout"])
     log_file = parsed["log_file"].strip()
-    conversation = env_bridge.resolve_conversation_to_thread_id(parsed["conversation"])
 
     cwd = os.path.realpath(os.getcwd())
     if not cwd and parsed["add_dirs"]:
@@ -420,6 +429,25 @@ def main(argv: list[str]) -> int:
 
         start_timeout = min(60.0, timeout) if timeout is not None else 60.0
         if conversation:
+            if prompt_model_override is not None and provider and model:
+                cfg_cmd = [
+                    "thread",
+                    "configure",
+                    conversation,
+                    "--provider",
+                    provider,
+                    "--model",
+                    model,
+                    "--json",
+                ]
+                for opt_k, opt_v in options.items():
+                    cfg_cmd.extend(["--option", f"{opt_k}={opt_v}"])
+                t3_client.run_t3_with_retry(
+                    cfg_cmd,
+                    timeout=min(30.0, start_timeout),
+                    deadline=deadline,
+                    retry_on_timeout=False,
+                )
             rc, out, err = t3_client.run_t3_with_retry(
                 ["thread", "send", conversation, "-", "--json"],
                 input_text=effective_prompt,

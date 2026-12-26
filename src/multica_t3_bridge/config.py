@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -58,6 +59,92 @@ FALLBACK_ANTIGRAVITY_MODELS: list[tuple[str, str]] = [
 ]
 
 KNOWN_EFFORT_SUFFIXES = ("-xhigh", "-high", "-medium", "-low", "-max", "-ultrathink")
+
+# Standalone HTML comment directive in issue description or blockquoted comment:
+#   <!-- t3-model: codex/gpt-6.3-astra effort=xhigh -->
+#   > <!-- t3-model: antigravity/gemini-4-carbon-high -->
+PROMPT_MODEL_DIRECTIVE_RE = re.compile(
+    r"^[ \t]*(?:>[ \t]*)?<!--[ \t]*t3-model:[ \t]*([^\n>]+?)[ \t]*-->[ \t]*$",
+    re.MULTILINE,
+)
+
+INFER_PROVIDER_ORDER = ("codex", "antigravity", "claudeAgent")
+
+
+def _infer_provider_for_model(raw_model: str) -> str:
+    """Infer provider instance ID from local T3 caches when directive omits `<provider>/`."""
+    candidates = [raw_model]
+    for suffix in KNOWN_EFFORT_SUFFIXES:
+        if raw_model.endswith(suffix):
+            candidates.append(raw_model[: -len(suffix)])
+            break
+    for prov in INFER_PROVIDER_ORDER:
+        cache = _load_provider_cache(prov)
+        if not cache or not isinstance(cache.get("models"), list):
+            continue
+        slugs = {
+            str(m.get("slug") or "").strip()
+            for m in cache["models"]
+            if isinstance(m, dict)
+        }
+        if any(c in slugs for c in candidates):
+            return prov
+    return ""
+
+
+def parse_prompt_model_override(
+    prompt: str,
+    default_provider: str = "antigravity",
+) -> Optional[tuple[str, str, dict[str, str]]]:
+    """Parse an explicit standalone `<!-- t3-model: ... -->` directive from prompt text.
+
+    Returns `(provider, model_slug, options_dict)` if a valid directive is present
+    (last directive wins when multiple appear), otherwise `None`.
+    """
+    if not prompt:
+        return None
+    matches = list(PROMPT_MODEL_DIRECTIVE_RE.finditer(prompt))
+    if not matches:
+        return None
+    spec = matches[-1].group(1).strip()
+    tokens = spec.split()
+    if not tokens:
+        return None
+
+    target = tokens[0].strip()
+    if not target or target.startswith("="):
+        return None
+
+    if "/" in target:
+        provider, raw_model = target.split("/", 1)
+        provider = provider.strip()
+        raw_model = raw_model.strip()
+    else:
+        raw_model = target
+        provider = _infer_provider_for_model(raw_model) or default_provider
+
+    if not raw_model:
+        return None
+
+    raw_effort = ""
+    extra_opts: dict[str, str] = {}
+    for tok in tokens[1:]:
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k or not v:
+            continue
+        if k in ("effort", "thinking", "thinking_level"):
+            raw_effort = v
+        else:
+            extra_opts[k] = v
+
+    model, options = resolve_model_and_options(provider, raw_model, raw_effort)
+    if not model:
+        return None
+    options.update(extra_opts)
+    return provider, model, options
 
 
 def is_path_like(target: str) -> bool:

@@ -272,6 +272,52 @@ def parse_cli_args(argv: list[str]) -> dict:
     return parsed
 
 
+def _format_model_display(provider: str, model: str) -> str:
+    if not model:
+        return "t3-project-default"
+    return f"{provider}/{model}" if provider != "antigravity" else model
+
+
+def _configure_resumed_thread_model(
+    conversation: str,
+    provider: str,
+    model: str,
+    options: dict[str, str],
+    *,
+    timeout: float,
+    deadline: Optional[float],
+    log_file: str = "",
+) -> bool:
+    cfg_cmd = [
+        "thread",
+        "configure",
+        conversation,
+        "--provider",
+        provider,
+        "--model",
+        model,
+        "--json",
+    ]
+    for opt_k, opt_v in options.items():
+        cfg_cmd.extend(["--option", f"{opt_k}={opt_v}"])
+    rc, out, err = t3_client.run_t3_with_retry(
+        cfg_cmd,
+        timeout=timeout,
+        deadline=deadline,
+        retry_on_timeout=False,
+    )
+    if rc != 0:
+        detail = err.strip() or out.strip() or f"exit={rc}"
+        warn = (
+            f"multica-t3-bridge: warning: thread configure failed for {conversation} "
+            f"({provider}/{model}): {detail}; keeping existing thread model"
+        )
+        print(warn, file=sys.stderr)
+        env_bridge.write_log_line(log_file, warn)
+        return False
+    return True
+
+
 def main(argv: list[str]) -> int:
     global _active_proxy, _active_thread_id, _stream_finished
 
@@ -318,10 +364,12 @@ def main(argv: list[str]) -> int:
         return 2
 
     stream_json = parsed["output_format"] == "stream-json"
-    provider = (os.environ.get("T3_BRIDGE_PROVIDER") or "antigravity").strip()
-    model, options = config.resolve_model_and_options(
-        provider, parsed["model"], parsed["effort"]
+    default_provider = (os.environ.get("T3_BRIDGE_PROVIDER") or "antigravity").strip()
+    default_model, default_options = config.resolve_model_and_options(
+        default_provider, parsed["model"], parsed["effort"]
     )
+    provider, model, options = default_provider, default_model, default_options
+    fallback_model_display = _format_model_display(default_provider, default_model)
     conversation = env_bridge.resolve_conversation_to_thread_id(parsed["conversation"])
     if conversation:
         m_new_comment = NEW_COMMENT_BLOCK_RE.search(prompt)
@@ -336,10 +384,7 @@ def main(argv: list[str]) -> int:
     if prompt_model_override is not None:
         provider, model, options = prompt_model_override
 
-    if not model:
-        model_display = "t3-project-default"
-    else:
-        model_display = f"{provider}/{model}" if provider != "antigravity" else model
+    model_display = _format_model_display(provider, model)
     timeout = t3_client.parse_go_duration(parsed["print_timeout"])
     log_file = parsed["log_file"].strip()
 
@@ -447,24 +492,17 @@ def main(argv: list[str]) -> int:
         start_timeout = min(60.0, timeout) if timeout is not None else 60.0
         if conversation:
             if prompt_model_override is not None and provider and model:
-                cfg_cmd = [
-                    "thread",
-                    "configure",
+                configured = _configure_resumed_thread_model(
                     conversation,
-                    "--provider",
                     provider,
-                    "--model",
                     model,
-                    "--json",
-                ]
-                for opt_k, opt_v in options.items():
-                    cfg_cmd.extend(["--option", f"{opt_k}={opt_v}"])
-                t3_client.run_t3_with_retry(
-                    cfg_cmd,
+                    options,
                     timeout=min(30.0, start_timeout),
                     deadline=deadline,
-                    retry_on_timeout=False,
+                    log_file=log_file,
                 )
+                if not configured:
+                    model_display = fallback_model_display
             rc, out, err = t3_client.run_t3_with_retry(
                 ["thread", "send", conversation, "-", "--json"],
                 input_text=effective_prompt,

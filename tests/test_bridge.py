@@ -244,11 +244,57 @@ class BridgeTestSuite(unittest.TestCase):
                     "```\n"
                 )
                 self.assertIsNone(bridge_config.parse_prompt_model_override(multica_doc_example_prompt))
+
+                # Malformed directives with empty provider or empty model must be rejected
+                self.assertIsNone(
+                    bridge_config.parse_prompt_model_override(
+                        "<!-- t3-model: /gpt-6.3-astra effort=high -->"
+                    )
+                )
+                self.assertIsNone(
+                    bridge_config.parse_prompt_model_override("<!-- t3-model: codex/ -->")
+                )
+                self.assertIsNone(
+                    bridge_config.parse_prompt_model_override("<!-- t3-model: / -->")
+                )
         finally:
             if old_base is None:
                 os.environ.pop("T3_BRIDGE_BASE_DIR", None)
             else:
                 os.environ["T3_BRIDGE_BASE_DIR"] = old_base
+
+    def test_resumed_thread_configure_failure_warns_and_returns_false(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        captured_cmds: list[list[str]] = []
+
+        def fake_run_with_retry(cmd: list[str], **_kwargs: object) -> tuple[int, str, str]:
+            captured_cmds.append(cmd)
+            return 1, "", "unknown model: codex/nonexistent"
+
+        orig = t3_client.run_t3_with_retry
+        stderr_buf = io.StringIO()
+        try:
+            t3_client.run_t3_with_retry = fake_run_with_retry
+            with redirect_stderr(stderr_buf):
+                ok = bridge_cli._configure_resumed_thread_model(
+                    "mcp:11111111-2222-3333-4444-555555555555",
+                    "codex",
+                    "nonexistent",
+                    {"reasoningEffort": "high"},
+                    timeout=10.0,
+                    deadline=None,
+                )
+        finally:
+            t3_client.run_t3_with_retry = orig
+
+        self.assertFalse(ok)
+        self.assertEqual(len(captured_cmds), 1)
+        self.assertIn("--option", captured_cmds[0])
+        self.assertIn("reasoningEffort=high", captured_cmds[0])
+        self.assertIn("thread configure failed", stderr_buf.getvalue())
+        self.assertIn("unknown model: codex/nonexistent", stderr_buf.getvalue())
 
     def test_pre_start_hooks_parallel_and_fail_open(self) -> None:
         with tempfile.TemporaryDirectory() as td:

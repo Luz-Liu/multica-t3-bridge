@@ -189,12 +189,13 @@ def parse_prompt_model_override(
         provider, raw_model = target.split("/", 1)
         provider = provider.strip()
         raw_model = raw_model.strip()
+        if not provider or not raw_model:
+            return None
     else:
         raw_model = target
-        provider = _infer_provider_for_model(raw_model) or default_provider
-
-    if not raw_model:
-        return None
+        provider = _infer_provider_for_model(raw_model) or default_provider.strip()
+        if not provider or not raw_model:
+            return None
 
     raw_effort = ""
     extra_opts: dict[str, str] = {}

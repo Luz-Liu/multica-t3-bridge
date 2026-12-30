@@ -536,6 +536,7 @@ def main(argv: list[str]) -> int:
                 if proxy is not None
                 else None
             ),
+            consume_bg_stops=(proxy.consume_bg_stops if proxy is not None else None),
         )
         duration = round(time.monotonic() - started, 3)
 

@@ -131,6 +131,7 @@ class SteerProxyServer:
         self.stop_event = threading.Event()
         self._hook_confirmed = False
         self._last_stop_fully_idle: Optional[bool] = None
+        self._bg_stop_count = 0
 
     @property
     def hook_confirmed(self) -> bool:
@@ -141,6 +142,13 @@ class SteerProxyServer:
     def last_stop_fully_idle(self) -> Optional[bool]:
         with self._lock:
             return self._last_stop_fully_idle
+
+    def consume_bg_stops(self) -> int:
+        """Return and reset the count of parent Stop(fullyIdle=False) events since last check."""
+        with self._lock:
+            count = self._bg_stop_count
+            self._bg_stop_count = 0
+            return count
 
     def start(self) -> None:
         proxy = self
@@ -241,6 +249,8 @@ class SteerProxyServer:
             self._last_stop_fully_idle = (
                 fully_idle if isinstance(fully_idle, bool) else None
             )
+            if fully_idle is False:
+                self._bg_stop_count += 1
 
         # Only wake immediately when all background tasks are done (`fullyIdle` is not False).
         if fully_idle is not False:

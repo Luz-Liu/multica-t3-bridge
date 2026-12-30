@@ -339,6 +339,67 @@ def _extract_reply_for_run(messages: object, run_id: str) -> str:
     return "\n\n".join(parts)
 
 
+def _classify_followup_runs(
+    messages: object, after_ord: int, up_to_ord: int
+) -> tuple[str, Optional[int]]:
+    """Inspect `messages` for user-initiated runs in `(after_ord, up_to_ord]`.
+
+    Returns:
+        ("user", first_user_ord) - an explicit user message initiated a run in range.
+        ("followup", None)       - no user message exists in range and the window
+                                   covers `after_ord` (background/system wakeup).
+        ("unknown", None)        - cannot determine reliably (non-list, empty/unparseable
+                                   runIds, or truncated past `after_ord`).
+    """
+    if not isinstance(messages, list):
+        return "unknown", None
+    min_ord: Optional[int] = None
+    first_user_ord: Optional[int] = None
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        msg_ord = _run_ordinal(str(msg.get("runId") or ""))
+        if msg_ord is None:
+            continue
+        if min_ord is None or msg_ord < min_ord:
+            min_ord = msg_ord
+        if msg.get("role") == "user" and after_ord < msg_ord <= up_to_ord:
+            if first_user_ord is None or msg_ord < first_user_ord:
+                first_user_ord = msg_ord
+    if first_user_ord is not None:
+        return "user", first_user_ord
+    if min_ord is None or (len(messages) >= 50 and min_ord > after_ord):
+        return "unknown", None
+    return "followup", None
+
+
+def _extract_reply_up_to_ordinal(
+    messages: object,
+    fallback_run_id: str,
+    *,
+    after_ord: int,
+    before_ord: int,
+) -> str:
+    """Return assistant reply for the highest run in `(after_ord, before_ord)` if any, else `fallback_run_id`."""
+    if isinstance(messages, list) and before_ord > after_ord + 1:
+        best_ord: Optional[int] = None
+        best_run_id = ""
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            rid = str(msg.get("runId") or "")
+            m_ord = _run_ordinal(rid)
+            if m_ord is not None and after_ord < m_ord < before_ord:
+                if best_ord is None or m_ord > best_ord:
+                    best_ord = m_ord
+                    best_run_id = rid
+        if best_run_id:
+            reply = _extract_reply_for_run(messages, best_run_id)
+            if reply:
+                return reply
+    return _extract_reply_for_run(messages, fallback_run_id)
+
+
 def _extract_json_array(raw: str) -> Optional[list]:
     text = raw.strip()
     if not text:
@@ -434,6 +495,7 @@ def poll_thread_until_done(
     deadline: Optional[float],
     stop_event: Optional[threading.Event] = None,
     is_push_confirmed: Optional[Callable[[], bool]] = None,
+    consume_bg_stops: Optional[Callable[[], int]] = None,
 ) -> tuple[str, str, str]:
     """Wait until `run_id` (and any background-task wakeups) finish.
 
@@ -532,16 +594,38 @@ def poll_thread_until_done(
         pending_req = int(thread.get("pendingRequestCount") or 0)
         latest_ord = _run_ordinal(latest_run_id)
 
+        was_awaiting = awaiting_bg_wakeup
+        bg_stops = consume_bg_stops() if consume_bg_stops is not None else 0
+        if bg_stops > 0:
+            awaiting_bg_wakeup = True
+            bg_grace_checks = 0
+
         if current_run_id and latest_run_id != current_run_id:
             if target_ord is not None and latest_ord is not None and latest_ord > target_ord:
-                if awaiting_bg_wakeup:
-                    # Background task completed and woke a follow-up run; track it to completion.
+                kind, first_user_ord = _classify_followup_runs(
+                    show.get("messages"), target_ord, latest_ord
+                )
+                if kind == "followup" or (awaiting_bg_wakeup and kind == "unknown"):
+                    # Background task completed and woke a follow-up run (possibly faster
+                    # than our poll interval); track it to completion. Preserve
+                    # awaiting_bg_wakeup if the newly adopted run also emitted a bg stop.
+                    still_awaiting_bg = (was_awaiting and bg_stops > 0) or (
+                        bg_stops > (latest_ord - target_ord)
+                    )
                     current_run_id = latest_run_id
                     target_ord = latest_ord
-                    awaiting_bg_wakeup = False
+                    awaiting_bg_wakeup = still_awaiting_bg
                     bg_grace_checks = 0
                 else:
-                    reply = _extract_reply_for_run(show.get("messages"), current_run_id)
+                    if kind == "user" and first_user_ord is not None:
+                        reply = _extract_reply_up_to_ordinal(
+                            show.get("messages"),
+                            current_run_id,
+                            after_ord=target_ord,
+                            before_ord=first_user_ord,
+                        )
+                    else:
+                        reply = _extract_reply_for_run(show.get("messages"), current_run_id)
                     return "completed", reply, ""
             else:
                 continue
@@ -572,6 +656,11 @@ def poll_thread_until_done(
                 # Brief grace window in case T3 cleared pendingBackgroundTasks moments
                 # before spawning the `Background activity updated` follow-up run.
                 bg_grace_checks += 1
+                next_sleep = (
+                    STOP_PUSH_FAST_RECHECK_SECONDS
+                    if POLL_INTERVAL_SECONDS >= 1.0
+                    else POLL_INTERVAL_SECONDS
+                )
                 continue
             reply = _extract_reply_for_run(show.get("messages"), current_run_id)
             return "completed", reply, ""
